@@ -660,7 +660,6 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             // Ukur kecepatan beberapa cara (masing-masing 5 dtk, tanpa jeda antar-frame, GetEvent tiap 3 frame seperti booth).
             // Hasil hanya dilaporkan; jalur booth tidak diubah oleh tes ini.
             if (okParam != 0) {
-                out.put("ukuranLiveViewDiizinkan_D1B0", p.avail[0xD1B0]?.joinToString(",") { Integer.toHexString(it) } ?: "-")
                 val hasil = JSONArray()
                 fun bench(label: String, ms: Long = 5000) {
                     var okN = 0; var waitN = 0; var maxMs = 0L; var sumWait = 0L; var sumXfer = 0L; var sumBytes = 0L; var dims = ""
@@ -702,18 +701,10 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                     try { bench("B baca antre 4x16KB") } finally { p.stopAsync() }
                     try { p.drainEvents() } catch (_: Exception) {}
                 } else hasil.put(JSONObject().put("cara", "B baca antre").put("error", "tidak bisa dipasang di HP ini"))
-                // C. Ukuran live view lebih kecil (bit D1B0: 2 Large, 4 Medium, 8 Small), lalu kembali ke semula.
-                val orig = p.props[0xD1B0] ?: 2
-                for ((bit, nama) in listOf(4 to "Medium", 8 to "Small")) {
-                    val v = (orig and 0xe.inv()) or bit
-                    val rc = try { p.canonSetProp(0xD1B0, v) } catch (e: Exception) { -1 }
-                    if (rc != 0x2001) { hasil.put(JSONObject().put("cara", "C ukuran $nama").put("error", "ditolak kamera (0x" + Integer.toHexString(rc) + ")")); continue }
-                    Thread.sleep(300)
-                    bench("C ukuran $nama", 4000)
-                }
-                try { p.canonSetProp(0xD1B0, orig); Thread.sleep(300); p.drainEvents() } catch (e: Exception) { steps.put("kembalikan D1B0 gagal: " + e.message) }
                 out.put("hasil", hasil)
             }
+            // Pastikan keluaran live view ke PC tetap menyala setelah tes (versi 0.8.7 sempat meninggalkannya di Medium).
+            p.props[0xD1B0]?.let { if (it and 0xe != 2) try { setPropRetry(p, 0xD1B0, 2) } catch (_: Exception) {} }
             if (okParam != 0) liveParam = okParam
             if (!wasLive) liveStopLocked()
             out.put("ok", okParam != 0).put("paramDipakai", Integer.toHexString(liveParam))

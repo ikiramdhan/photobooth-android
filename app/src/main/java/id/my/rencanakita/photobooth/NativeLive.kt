@@ -124,9 +124,41 @@ class NativeLive(
 
     private fun sleep(ms: Long) { try { Thread.sleep(ms) } catch (_: Exception) {} }
 
-    private fun draw(bmp: Bitmap, paint: Paint, m: Matrix) {
-        if (!tv.isAvailable) return
-        val c = try { tv.lockCanvas() } catch (_: Exception) { null } ?: return
+    // ---- Kanvas GPU ----
+    // TextureView.lockCanvas() menggambar di CPU (sekitar 24 ms per frame di HP pengguna, nyaris habiskan jatah 33 ms).
+    // Surface.lockHardwareCanvas() (Android 6+) menggambar dengan GPU. Bila gagal, kembali ke cara lama untuk seterusnya.
+    private val drawLock = Any()
+    private var surf: android.view.Surface? = null
+    private var surfTex: android.graphics.SurfaceTexture? = null
+    @Volatile private var hwOk = android.os.Build.VERSION.SDK_INT >= 23
+    private var hwLogged = false
+
+    private fun lockC(): android.graphics.Canvas? {
+        if (!tv.isAvailable) return null
+        if (hwOk) {
+            val st = tv.surfaceTexture ?: return null
+            if (st !== surfTex) { try { surf?.release() } catch (_: Exception) {}; surf = android.view.Surface(st); surfTex = st }
+            try {
+                val c = surf!!.lockHardwareCanvas()
+                if (!hwLogged) { hwLogged = true; Ptp.log("gambar live view: GPU") }
+                return c
+            } catch (e: Exception) {
+                Ptp.log("gambar GPU gagal (" + (e.message ?: e.javaClass.simpleName) + "), pakai cara biasa")
+                hwOk = false
+                try { surf?.release() } catch (_: Exception) {}
+                surf = null; surfTex = null
+            }
+        }
+        return try { tv.lockCanvas() } catch (_: Exception) { null }
+    }
+
+    private fun unlockC(c: android.graphics.Canvas) {
+        val s = surf
+        try { if (hwOk && s != null) s.unlockCanvasAndPost(c) else tv.unlockCanvasAndPost(c) } catch (_: Exception) {}
+    }
+
+    private fun draw(bmp: Bitmap, paint: Paint, m: Matrix) = synchronized(drawLock) {
+        val c = lockC() ?: return@synchronized
         try {
             c.drawColor(bg, PorterDuff.Mode.SRC)
             val r = rect
@@ -150,15 +182,14 @@ class NativeLive(
                 c.restore()
             }
         } finally {
-            try { tv.unlockCanvasAndPost(c) } catch (_: Exception) {}
+            unlockC(c)
         }
     }
 
     /** Kosongkan layar (dipakai saat berhenti). */
-    fun clear() {
-        if (!tv.isAvailable) return
-        val c = try { tv.lockCanvas() } catch (_: Exception) { null } ?: return
-        try { c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR) } finally { try { tv.unlockCanvasAndPost(c) } catch (_: Exception) {} }
+    fun clear() = synchronized(drawLock) {
+        val c = lockC() ?: return@synchronized
+        try { c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR) } finally { unlockC(c) }
     }
 
     companion object {
