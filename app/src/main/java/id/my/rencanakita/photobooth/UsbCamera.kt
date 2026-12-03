@@ -484,6 +484,9 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
      */
     /** Frame JPEG terakhir (untuk gambar langsung oleh Android) dan nomor urut berkas live.jpg terakhir yang ditulis. */
     @Volatile var lastJpeg: ByteArray? = null
+    @Volatile var lastOff = 0
+    @Volatile var lastLen = 0
+    @Volatile var lastUsbMs = 0L
     @Volatile var liveSeq = 0
 
     fun liveFrame(dir: java.io.File, write: Boolean = true): String = synchronized(lock) {
@@ -504,9 +507,11 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 frameCount = 0; lastEvt = now
                 try { p.pollEvents() } catch (e: java.io.IOException) { throw e }
             }
-            val fr = p.canonLiveFrame(liveParam)
-            val code: Int = fr.first
-            val jpeg: ByteArray? = fr.second
+            val tUsb = System.currentTimeMillis()
+            val fr = p.canonLiveFrameRaw(liveParam, quick = true)
+            lastUsbMs = System.currentTimeMillis() - tUsb
+            val code: Int = fr.code
+            val jpeg: ByteArray? = fr.buf
             if (jpeg == null) {
                 liveErr = "kamera belum mengirim gambar (kode 0x" + code.toString(16) + ")"
                 if (code == 0x2003 || code == 0x2002) {
@@ -521,16 +526,16 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
                 return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")
             }
-            lastJpeg = jpeg
+            lastJpeg = jpeg; lastOff = fr.off; lastLen = fr.len
             if (write) {
                 dir.mkdirs()
                 val tmp = java.io.File(dir, "live.tmp")
-                tmp.writeBytes(jpeg)
+                java.io.FileOutputStream(tmp).use { it.write(jpeg, fr.off, fr.len) }
                 tmp.renameTo(java.io.File(dir, "live.jpg"))
                 liveSeq++
             }
             liveFails = 0; liveWaits = 0; liveFrames++
-            JSONObject().put("ok", true).put("bytes", jpeg.size).toString()
+            JSONObject().put("ok", true).put("bytes", fr.len).toString()
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
             liveErr = "frame ke-" + (liveFrames + 1) + ": " + msg

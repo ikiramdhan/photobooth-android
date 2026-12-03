@@ -25,7 +25,7 @@ class Ptp(
         }
         fun dump(): String = synchronized(ring) { ring.joinToString("\n") }
         /** Ukuran baca per bulkTransfer: 16 KB, batas aman buffer USB Android (sesuai panduan). */
-        const val CHUNK = 16384
+        val CHUNK = if (android.os.Build.VERSION.SDK_INT >= 28) 262144 else 16384
     }
 
     /** Batas tunggu baca USB (ms). libgphoto2 memakai 20 dtk untuk operasi normal: kamera bisa lambat menjawab (AF, mirror). */
@@ -44,7 +44,7 @@ class Ptp(
     /** Pastikan minimal n byte sudah ada di buffer. Buffer membesar bertahap, tanpa menyalin ulang tiap paket. */
     private fun fill(n: Int) {
         while (pLen < n) {
-            if (pending.size - pLen < 65536) pending = pending.copyOf(maxOf(pending.size * 2, pLen + 65536))
+            if (pending.size - pLen < CHUNK) pending = pending.copyOf(maxOf(pending.size * 2, pLen + CHUNK))
             val t0 = System.currentTimeMillis()
             var r = conn.bulkTransfer(inEp, pending, pLen, CHUNK, readTimeout)
             if (r < 0 && System.currentTimeMillis() - t0 < 300) {
@@ -145,21 +145,27 @@ class Ptp(
             // Spesifikasi PTP/USB: fase data yang panjangnya kelipatan ukuran paket diakhiri paket kosong (ZLP).
             if (dl % outEp.maxPacketSize == 0) conn.bulkTransfer(outEp, ByteArray(0), 0, 1000)
         }
-        val data = java.io.ByteArrayOutputStream()
+        var first: ByteArray? = null
+        var data: java.io.ByteArrayOutputStream? = null
         val myTid = tid
         try {
             while (true) {
                 val c = nextContainer()
                 if (c.tid != myTid) { log("buang paket lama tid=" + c.tid + " (sekarang " + myTid + ")"); continue }
                 when (c.type) {
-                    2 -> data.write(c.payload)
+                    2 -> {
+                        // Biasanya hanya satu paket data: simpan apa adanya tanpa disalin lagi.
+                        if (first == null && data == null) first = c.payload
+                        else { if (data == null) { data = java.io.ByteArrayOutputStream(); data!!.write(first!!); first = null }; data!!.write(c.payload) }
+                    }
                     3 -> {
                         tid++
+                        val body = first ?: data?.toByteArray() ?: ByteArray(0)
                         val ms = System.currentTimeMillis() - t0
                         // Perintah rutin yang berhasil cepat tidak dicatat agar log tidak penuh.
                         val quiet = (code == 0x9116 || code == 0x9153) && (c.code == 0x2001 || c.code == 0xA102) && ms < 1000
-                        if (!quiet) log(hex(code) + " -> " + hex(c.code) + " " + data.size() + "B " + ms + "ms")
-                        return Reply(c.code, data.toByteArray())
+                        if (!quiet) log(hex(code) + " -> " + hex(c.code) + " " + body.size + "B " + ms + "ms")
+                        return Reply(c.code, body)
                     }
                     else -> {}
                 }
@@ -183,29 +189,38 @@ class Ptp(
     }
 
     /** Hasil mentah satu permintaan 0x9153: kode balasan, JPEG (atau null), dan ringkasan blok untuk diagnosa. */
-    class LiveRaw(val code: Int, val jpeg: ByteArray?, val desc: String)
+    class LiveRaw(val code: Int, val jpeg: ByteArray?, val desc: String, val buf: ByteArray? = null, val off: Int = 0, val len: Int = 0)
 
     /** Satu frame live view dari 0x9153: rantai blok [u32 panjang termasuk header][u32 tipe][isi]; tipe 1/11 (dan 9 mode movie) = JPEG. */
-    fun canonLiveFrameRaw(param: Int = 0x00100000): LiveRaw {
+    /** quick = true: tanpa ringkasan dan tanpa menyalin JPEG (buf/off/len menunjuk ke data asli). */
+    fun canonLiveFrameRaw(param: Int = 0x00100000, quick: Boolean = false): LiveRaw {
         val r = command(0x9153, param)
         val d = r.data
         val sb = StringBuilder("size=").append(d.size).append(" blok=")
         if (r.code != 0x2001) return LiveRaw(r.code, null, sb.toString())
         var o = 0
         var found: ByteArray? = null
+        var fOff = 0; var fLen = 0
         while (o + 8 <= d.size) {
             val len = u32(d, o)
             val type = u32(d, o + 4)
-            if (len < 8 || o + len > d.size) { sb.append("[rusak@").append(o).append(']'); break }
-            sb.append(type.toString(16)).append(':').append(len).append(' ')
-            if (found == null && (type == 1 || type == 11 || type == 9) && len > 8) found = d.copyOfRange(o + 8, o + len)
+            if (len < 8 || o + len > d.size) { if (!quick) sb.append("[rusak@").append(o).append(']'); break }
+            if (!quick) sb.append(type.toString(16)).append(':').append(len).append(' ')
+            if (fLen == 0 && (type == 1 || type == 11 || type == 9) && len > 8) {
+                fOff = o + 8; fLen = len - 8
+                if (quick) return LiveRaw(r.code, null, "", d, fOff, fLen)
+                found = d.copyOfRange(fOff, fOff + fLen)
+            }
             o += len
         }
         if (found == null) {
             // Cadangan: cari penanda JPEG bila format blok tidak dikenali.
             var s0 = -1
             for (i in 0 until d.size - 3) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD8.toByte() && d[i + 2] == 0xFF.toByte()) { s0 = i; break }
-            if (s0 >= 0) for (i in d.size - 2 downTo s0 + 2) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD9.toByte()) { found = d.copyOfRange(s0, i + 2); sb.append(" (jpeg@").append(s0).append(')'); break }
+            if (s0 >= 0) for (i in d.size - 2 downTo s0 + 2) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD9.toByte()) {
+                if (quick) return LiveRaw(r.code, null, "", d, s0, i + 2 - s0)
+                found = d.copyOfRange(s0, i + 2); sb.append(" (jpeg@").append(s0).append(')'); break
+            }
         }
         return LiveRaw(r.code, found, sb.toString().trim())
     }

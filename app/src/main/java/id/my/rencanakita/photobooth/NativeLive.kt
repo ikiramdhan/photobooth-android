@@ -33,26 +33,26 @@ class NativeLive(
     @Volatile var filter: ColorMatrixColorFilter? = null
     private var thread: Thread? = null
 
+    private class Frame(val buf: ByteArray, val off: Int, val len: Int, val usbMs: Long)
+    private val latest = java.util.concurrent.atomic.AtomicReference<Frame?>(null)
+    private val signal = Object()
+
     fun start() {
         if (running) return
         running = true
-        thread = Thread({ loop() }, "pb-native-live").also { it.start() }
+        thread = Thread({ producer() }, "pb-native-usb").also { it.start() }
+        Thread({ consumer() }, "pb-native-draw").start()
     }
 
     fun stop() {
         running = false
+        synchronized(signal) { signal.notifyAll() }
     }
 
-    private fun loop() {
-        val opts = BitmapFactory.Options().apply { inMutable = true }
-        var reuse: Bitmap? = null
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val m = Matrix()
+    /** Thread USB: terus meminta frame ke kamera dan menaruh yang terbaru (frame lama dibuang bila belum sempat digambar). */
+    private fun producer() {
         var n = 0
         var fails = 0
-        var frames = 0
-        var fpsN = 0
-        var fpsT = System.currentTimeMillis()
         Ptp.log("live view native mulai")
         while (running) {
             val js = try { usb.liveFrame(dir, n % 3 == 0) } catch (e: Exception) { JSONObject().put("ok", false).put("error", e.message).toString() }
@@ -64,31 +64,62 @@ class NativeLive(
                     running = false
                     Ptp.log("live view native berhenti: " + o.optString("error"))
                     onEvent("dead", JSONObject().put("error", o.optString("error", "frame gagal")))
+                    synchronized(signal) { signal.notifyAll() }
                     break
                 }
                 sleep(200); continue
             }
-            if (o.optBoolean("wait")) { sleep(15); continue }
+            if (o.optBoolean("wait")) { sleep(10); continue }
             fails = 0
-            val jpeg = usb.lastJpeg ?: continue
+            val buf = usb.lastJpeg ?: continue
+            latest.set(Frame(buf, usb.lastOff, usb.lastLen, usb.lastUsbMs))
+            synchronized(signal) { signal.notifyAll() }
+            sleep(5)
+        }
+        synchronized(signal) { signal.notifyAll() }
+    }
+
+    /** Thread gambar: decode frame terbaru (RGB_565, bitmap dipakai ulang) lalu gambar ke TextureView. */
+    private fun consumer() {
+        val opts = BitmapFactory.Options().apply { inMutable = true; inPreferredConfig = Bitmap.Config.RGB_565 }
+        var reuse: Bitmap? = null
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val m = Matrix()
+        var frames = 0
+        var fpsN = 0
+        var fpsT = System.currentTimeMillis()
+        var usbSum = 0L; var decSum = 0L; var drawSum = 0L
+        var logT = fpsT
+        while (running) {
+            var f = latest.getAndSet(null)
+            if (f == null) {
+                synchronized(signal) { if (running && latest.get() == null) try { signal.wait(500) } catch (_: Exception) {} }
+                continue
+            }
+            val t0 = System.currentTimeMillis()
             opts.inBitmap = reuse
-            var bmp: Bitmap? = try { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) } catch (_: IllegalArgumentException) { null }
+            var bmp: Bitmap? = try { BitmapFactory.decodeByteArray(f.buf, f.off, f.len, opts) } catch (_: IllegalArgumentException) { null }
             if (bmp == null) {
                 opts.inBitmap = null
-                bmp = try { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) } catch (_: Exception) { null }
+                bmp = try { BitmapFactory.decodeByteArray(f.buf, f.off, f.len, opts) } catch (_: Exception) { null }
             }
             if (bmp == null) continue
             reuse = bmp
+            val t1 = System.currentTimeMillis()
             draw(bmp, paint, m)
+            val t2 = System.currentTimeMillis()
             frames++; fpsN++
+            usbSum += f.usbMs; decSum += t1 - t0; drawSum += t2 - t1
             val now = System.currentTimeMillis()
             if (now - fpsT >= 1000) {
-                onEvent("fps", JSONObject().put("fps", Math.round(fpsN * 1000.0 / (now - fpsT))).put("frames", frames))
-                fpsN = 0; fpsT = now
+                val fps = Math.round(fpsN * 1000.0 / (now - fpsT))
+                val u = usbSum / fpsN; val d = decSum / fpsN; val w = drawSum / fpsN
+                onEvent("fps", JSONObject().put("fps", fps).put("frames", frames).put("usb", u).put("dec", d).put("draw", w))
+                if (now - logT >= 5000) { Ptp.log("native: $fps fps, usb $u ms, decode $d ms, gambar $w ms"); logT = now }
+                fpsN = 0; fpsT = now; usbSum = 0; decSum = 0; drawSum = 0
             }
-            sleep(10)
         }
-        Ptp.log("live view native selesai (" + frames + " frame)")
+        Ptp.log("live view native selesai (" + frames + " frame digambar)")
     }
 
     private fun sleep(ms: Long) { try { Thread.sleep(ms) } catch (_: Exception) {} }
