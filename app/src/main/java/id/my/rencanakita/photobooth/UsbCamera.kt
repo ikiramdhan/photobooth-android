@@ -157,6 +157,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private fun closeSessLocked() {
         val s = sess ?: return
         sess = null
+        if (evtConn === s.conn) evtConn = null
         if (liveOn) {
             liveOn = false
             try { s.ptp.canonSetProp(0xD1B0, 0) } catch (_: Exception) {}
@@ -165,6 +166,31 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         try { s.ptp.command(0x9114, 0) } catch (_: Exception) {}
         try { s.conn.releaseInterface(s.intf) } catch (_: Exception) {}
         try { s.conn.close() } catch (_: Exception) {}
+    }
+
+    /**
+     * Baca jalur event (interrupt endpoint) terus-menerus di thread sendiri, seperti host PTP pada umumnya.
+     * Bila jalur ini tidak dibaca, antrean event di kamera bisa penuh lalu kamera memblokir jalur data.
+     */
+    @Volatile private var evtConn: android.hardware.usb.UsbDeviceConnection? = null
+    private fun startEventReader(conn: android.hardware.usb.UsbDeviceConnection, ep: android.hardware.usb.UsbEndpoint) {
+        evtConn = conn
+        Thread {
+            val buf = ByteArray(maxOf(64, ep.maxPacketSize))
+            var n = 0
+            Ptp.log("pembaca event interrupt mulai")
+            while (evtConn === conn) {
+                val r = try { conn.bulkTransfer(ep, buf, buf.size, 1000) } catch (_: Exception) { -2 }
+                if (r > 0) {
+                    n++
+                    if (n <= 10 || n % 100 == 0) {
+                        val code = if (r >= 8) ((buf[6].toInt() and 0xFF) or ((buf[7].toInt() and 0xFF) shl 8)) else 0
+                        Ptp.log("event interrupt #" + n + " kode 0x" + Integer.toHexString(code) + " " + r + "B")
+                    }
+                } else if (r == -2) break
+            }
+            Ptp.log("pembaca event interrupt berhenti (" + n + " event)")
+        }.start()
     }
 
     /** Kamera Canon pertama yang terhubung (atau null). */
@@ -192,8 +218,14 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
             }
             if (inEp == null || outEp == null) throw java.io.IOException("Endpoint USB tidak lengkap.")
+            var intEp: android.hardware.usb.UsbEndpoint? = null
+            for (e in 0 until intf.endpointCount) {
+                val ep = intf.getEndpoint(e)
+                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_INT && ep.direction == UsbConstants.USB_DIR_IN) intEp = ep
+            }
             val ptp = Ptp(conn, inEp, outEp, intf.id)
             recoverTarget = ptp
+            if (intEp != null) startEventReader(conn, intEp)
             ptp.drain()
             ptp.recover(false)
             try { ptp.deviceInfo() } catch (_: Exception) { ptp.reset() } // sama seperti Baca info: kamera Canon senang dibangunkan dulu
@@ -341,6 +373,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private fun dropSessLocked() {
         val s0 = sess
         sess = null
+        if (s0 != null && evtConn === s0.conn) evtConn = null
         liveOn = false
         if (s0 != null) {
             try { s0.ptp.recover(false) } catch (_: Exception) {}
@@ -532,7 +565,6 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     fun props(): String = synchronized(lock) {
         try {
             val s = ensureSessLocked()
-            if (!liveOn) keepAliveLocked(s.ptp)
             s.ptp.drainEvents()
             propsJsonLocked(s.ptp)
         } catch (e: Exception) {
@@ -621,27 +653,29 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
                 if (okParam != 0) break
             }
-            // Ketahanan: ambil frame beruntun sampai 60, catat di mana kamera berhenti menjawab.
+            // Ketahanan: ambil frame terus selama 15 dtk (seperti pemakaian di booth), catat tiap 3 dtk dan di mana kamera berhenti.
             if (okParam != 0) {
-                var okN = 0; var waitN = 0; var evTotal = 0; var maxMs = 0L
+                var okN = 0; var waitN = 0; var maxMs = 0L
                 val tStart = System.currentTimeMillis()
-                for (i in 1..60) {
+                var nextMark = tStart + 3000
+                var i = 0
+                while (System.currentTimeMillis() - tStart < 15000) {
+                    i++
                     val t0 = System.currentTimeMillis()
                     try {
-                        evTotal += p.drainEvents()
+                        p.drainEvents()
                         val r = p.canonLiveFrameRaw(okParam)
                         val ms = System.currentTimeMillis() - t0
                         if (ms > maxMs) maxMs = ms
-                        if (r.jpeg != null) okN++ else waitN++
-                        if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("beruntun #$i kode=" + Integer.toHexString(r.code) + " (berhenti)"); break }
-                        if (i % 10 == 0) steps.put("beruntun #$i: frame=$okN belum-siap=$waitN event=$evTotal maks=${maxMs}ms")
+                        if (r.jpeg != null) okN++ else { waitN++; Thread.sleep(30) }
+                        if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("detik " + (t0 - tStart) / 1000 + " kode=" + Integer.toHexString(r.code) + " (berhenti)"); break }
                     } catch (e: Exception) {
-                        steps.put("beruntun #$i GAGAL setelah ${System.currentTimeMillis() - t0}ms: " + e.message + " (frame ok sebelumnya: $okN)")
-                        p.drain()
+                        steps.put("detik " + (t0 - tStart) / 1000.0 + " GAGAL: " + e.message + " (frame ok sebelumnya: $okN)")
                         break
                     }
+                    if (System.currentTimeMillis() >= nextMark) { nextMark += 3000; steps.put("detik " + (System.currentTimeMillis() - tStart) / 1000 + ": frame=$okN belum-siap=$waitN maks=${maxMs}ms") }
                 }
-                out.put("beruntun", "frame=$okN belum-siap=$waitN event=$evTotal dalam ${System.currentTimeMillis() - tStart}ms")
+                out.put("beruntun", "frame=$okN belum-siap=$waitN dalam ${System.currentTimeMillis() - tStart}ms")
             }
             if (okParam != 0) liveParam = okParam
             if (!wasLive) liveStopLocked()

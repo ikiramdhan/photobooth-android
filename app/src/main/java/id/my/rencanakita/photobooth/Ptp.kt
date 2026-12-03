@@ -43,8 +43,15 @@ class Ptp(
     private fun fill(n: Int) {
         while (pLen < n) {
             if (pending.size - pLen < 65536) pending = pending.copyOf(maxOf(pending.size * 2, pLen + 65536))
-            val r = conn.bulkTransfer(inEp, pending, pLen, 65536, readTimeout)
-            if (r < 0) throw IOException("USB tidak merespons (timeout)")
+            val t0 = System.currentTimeMillis()
+            var r = conn.bulkTransfer(inEp, pending, pLen, 65536, readTimeout)
+            if (r < 0 && System.currentTimeMillis() - t0 < 300) {
+                // Gagal seketika = endpoint di-stall kamera. Pulihkan sesuai spesifikasi PTP lalu baca lagi sekali.
+                log("baca ditolak seketika (" + (System.currentTimeMillis() - t0) + "ms): stall, dibersihkan")
+                clearStall()
+                r = conn.bulkTransfer(inEp, pending, pLen, 65536, readTimeout)
+            }
+            if (r < 0) throw IOException("USB tidak merespons (" + (if (System.currentTimeMillis() - t0 < 300) "ditolak" else "timeout") + ")")
             pLen += r
         }
     }
@@ -72,6 +79,16 @@ class Ptp(
         }
         try { Thread.sleep(400) } catch (_: Exception) {}
         tid = 0
+    }
+
+    /** Pemulihan stall menurut PTP/USB: Get Device Status (0x67) lalu CLEAR_FEATURE(ENDPOINT_HALT) di kedua endpoint bulk. */
+    fun clearStall() {
+        val st = ByteArray(16)
+        val n = try { conn.controlTransfer(0xA1, 0x67, 0, intfNum, st, st.size, 1000) } catch (_: Exception) { -1 }
+        if (n >= 4) log("status perangkat: 0x" + Integer.toHexString(u16(st, 2)))
+        for (ep in arrayOf(inEp, outEp)) {
+            try { conn.controlTransfer(0x02, 0x01, 0, ep.address, null, 0, 1000) } catch (_: Exception) {}
+        }
     }
 
     /** Buang sisa data lama di buffer (dipakai setelah error). */
@@ -108,7 +125,8 @@ class Ptp(
         while (w < 0 && tries++ < 3) {
             // Kirim gagal: buka blokir endpoint lalu coba lagi (tanpa Device Reset, yang menutup sesi kamera).
             log("kirim " + hex(code) + " gagal, coba lagi #" + tries)
-            recover(false)
+            clearStall()
+            Thread.sleep(150)
             w = conn.bulkTransfer(outEp, out, out.size, 3000)
         }
         if (w < 0) { log("kirim " + hex(code) + " GAGAL total"); throw IOException("Gagal mengirim perintah ke kamera (0x" + code.toString(16) + "). Matikan lalu nyalakan kamera, colok ulang kabel") }
