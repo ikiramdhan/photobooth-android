@@ -482,7 +482,11 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
      * Ambil satu frame live view ke dir/live.jpg. Sebelum tiap percobaan event dikuras; 0xA102/0x2019 diulang
      * dengan jeda try*5 ms sampai 3 dtk (pola libgphoto2). {ok, wait:true} bila kamera belum mengirim gambar.
      */
-    fun liveFrame(dir: java.io.File): String = synchronized(lock) {
+    /** Frame JPEG terakhir (untuk gambar langsung oleh Android) dan nomor urut berkas live.jpg terakhir yang ditulis. */
+    @Volatile var lastJpeg: ByteArray? = null
+    @Volatile var liveSeq = 0
+
+    fun liveFrame(dir: java.io.File, write: Boolean = true): String = synchronized(lock) {
         try {
             if (!liveOn || sess == null) {
                 return@synchronized err("Live view belum aktif" + if (liveErr.isNotEmpty()) ". Penyebab: $liveErr" else "")
@@ -517,10 +521,14 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
                 return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")
             }
-            dir.mkdirs()
-            val tmp = java.io.File(dir, "live.tmp")
-            tmp.writeBytes(jpeg)
-            tmp.renameTo(java.io.File(dir, "live.jpg"))
+            lastJpeg = jpeg
+            if (write) {
+                dir.mkdirs()
+                val tmp = java.io.File(dir, "live.tmp")
+                tmp.writeBytes(jpeg)
+                tmp.renameTo(java.io.File(dir, "live.jpg"))
+                liveSeq++
+            }
             liveFails = 0; liveWaits = 0; liveFrames++
             JSONObject().put("ok", true).put("bytes", jpeg.size).toString()
         } catch (e: Exception) {

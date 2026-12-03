@@ -29,6 +29,9 @@ class MainActivity : Activity() {
 
     private lateinit var web: WebView
     private lateinit var usb: UsbCamera
+    private lateinit var liveView: android.view.TextureView
+    private lateinit var nativeLive: NativeLive
+    private var resumeNative = false
     @Volatile private var remoteOn = false
 
     /** Jembatan JavaScript. Hanya dipakai oleh halaman dari situs sendiri dan halaman diagnosa. */
@@ -116,8 +119,36 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun liveTest(reqId: String) = liveCall(reqId) { usb.liveTest(java.io.File(cacheDir, "pbcam")) }
 
+        /**
+         * Live view native: {on, x, y, w, h (piksel layar), rot, mirror, filter, bg}.
+         * Dipanggil halaman saat layar kamera tampil, berubah ukuran, atau filter diganti.
+         */
         @JavascriptInterface
-        fun version(): String = "0.7.1"
+        fun nativeLive(json: String) {
+            val o = try { org.json.JSONObject(json) } catch (_: Exception) { return }
+            runOnUiThread {
+                if (!o.optBoolean("on")) {
+                    nativeLive.stop(); resumeNative = false
+                    setNativeVisible(false)
+                    return@runOnUiThread
+                }
+                val x = o.optDouble("x", 0.0).toFloat(); val y = o.optDouble("y", 0.0).toFloat()
+                nativeLive.rect = android.graphics.RectF(x, y, x + o.optDouble("w", 0.0).toFloat(), y + o.optDouble("h", 0.0).toFloat())
+                nativeLive.rot = o.optInt("rot", 0)
+                nativeLive.mirror = o.optBoolean("mirror", false)
+                nativeLive.filter = NativeLive.filterFor(o.optString("filter", "none"))
+                try { nativeLive.bg = Color.parseColor(o.optString("bg", "#05070b")) } catch (_: Exception) {}
+                setNativeVisible(o.optBoolean("show", true))
+                nativeLive.start()
+            }
+        }
+
+        /** Nomor urut frame terakhir yang ditulis ke /__pbcam/live.jpg. */
+        @JavascriptInterface
+        fun liveSeq(): Int = usb.liveSeq
+
+        @JavascriptInterface
+        fun version(): String = "0.8.0"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -129,7 +160,20 @@ class MainActivity : Activity() {
 
         web = WebView(this)
         web.setBackgroundColor(Color.parseColor("#e9eef5"))
-        setContentView(web)
+        // Live view Canon digambar langsung di TextureView di belakang WebView (WebView dibuat tembus pandang saat aktif).
+        liveView = android.view.TextureView(this)
+        liveView.isOpaque = false
+        val root = android.widget.FrameLayout(this)
+        root.setBackgroundColor(Color.parseColor("#05070b"))
+        root.addView(liveView, android.widget.FrameLayout.LayoutParams(-1, -1))
+        root.addView(web, android.widget.FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
+        nativeLive = NativeLive(liveView, usb, java.io.File(cacheDir, "pbcam")) { type, data ->
+            runOnUiThread {
+                if (type == "dead") setNativeVisible(false)
+                web.evaluateJavascript("window.dispatchEvent(new CustomEvent('pb-native',{detail:" + data.put("type", type).toString() + "}))", null)
+            }
+        }
 
         val s = web.settings
         s.javaScriptEnabled = true
@@ -226,9 +270,19 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         usb.start()
+        if (resumeNative) {
+            resumeNative = false
+            Thread { usb.liveStart(); runOnUiThread { nativeLive.start() } }.start()
+        }
+    }
+
+    private fun setNativeVisible(on: Boolean) {
+        web.setBackgroundColor(if (on) Color.TRANSPARENT else Color.parseColor("#e9eef5"))
+        if (!on) nativeLive.clear()
     }
 
     override fun onStop() {
+        if (nativeLive.running) { resumeNative = true; nativeLive.stop() }
         // Ke latar belakang: matikan live view saja; koneksi USB tetap (membuka ulang koneksi sering gagal di perintah pertama).
         usb.pause()
         super.onStop()
