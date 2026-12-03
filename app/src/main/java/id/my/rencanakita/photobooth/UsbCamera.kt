@@ -164,7 +164,6 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private fun closeSessLocked() {
         val s = sess ?: return
         sess = null
-        if (evtConn === s.conn) evtConn = null
         if (liveOn) {
             liveOn = false
             try { s.ptp.canonSetProp(0xD1B0, 0) } catch (_: Exception) {}
@@ -175,30 +174,9 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         try { s.conn.close() } catch (_: Exception) {}
     }
 
-    /**
-     * Baca jalur event (interrupt endpoint) terus-menerus di thread sendiri, seperti host PTP pada umumnya.
-     * Bila jalur ini tidak dibaca, antrean event di kamera bisa penuh lalu kamera memblokir jalur data.
-     */
-    @Volatile private var evtConn: android.hardware.usb.UsbDeviceConnection? = null
-    private fun startEventReader(conn: android.hardware.usb.UsbDeviceConnection, ep: android.hardware.usb.UsbEndpoint) {
-        evtConn = conn
-        Thread {
-            val buf = ByteArray(maxOf(64, ep.maxPacketSize))
-            var n = 0
-            Ptp.log("pembaca event interrupt mulai")
-            while (evtConn === conn) {
-                val r = try { conn.bulkTransfer(ep, buf, buf.size, 1000) } catch (_: Exception) { -2 }
-                if (r > 0) {
-                    n++
-                    if (n <= 10 || n % 100 == 0) {
-                        val code = if (r >= 8) ((buf[6].toInt() and 0xFF) or ((buf[7].toInt() and 0xFF) shl 8)) else 0
-                        Ptp.log("event interrupt #" + n + " kode 0x" + Integer.toHexString(code) + " " + r + "B")
-                    }
-                } else if (r == -2) break
-            }
-            Ptp.log("pembaca event interrupt berhenti (" + n + " event)")
-        }.start()
-    }
+    // Catatan: Canon EOS tidak memakai jalur interrupt untuk event (event diambil lewat 0x9116).
+    // Thread pembaca interrupt dengan bulkTransfer 1000 ms dulu membuat frame live view tertahan sampai 1 detik
+    // (array dikunci JNI selama menunggu sehingga GC dan transfer lain ikut tertahan), jadi sengaja tidak dipakai.
 
     /** Kamera Canon pertama yang terhubung (atau null). */
     fun firstCanon(): UsbDevice? = mgr.deviceList.values.firstOrNull { it.vendorId == CANON_VID && isStillImage(it) }
@@ -225,14 +203,8 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
             }
             if (inEp == null || outEp == null) throw java.io.IOException("Endpoint USB tidak lengkap.")
-            var intEp: android.hardware.usb.UsbEndpoint? = null
-            for (e in 0 until intf.endpointCount) {
-                val ep = intf.getEndpoint(e)
-                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_INT && ep.direction == UsbConstants.USB_DIR_IN) intEp = ep
-            }
             val ptp = Ptp(conn, inEp, outEp, intf.id)
             recoverTarget = ptp
-            if (intEp != null) startEventReader(conn, intEp)
             ptp.drain()
             ptp.recover(false)
             try { ptp.deviceInfo() } catch (_: Exception) { ptp.reset() } // sama seperti Baca info: kamera Canon senang dibangunkan dulu
@@ -385,7 +357,6 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private fun dropSessLocked() {
         val s0 = sess
         sess = null
-        if (s0 != null && evtConn === s0.conn) evtConn = null
         liveOn = false
         if (s0 != null) {
             try { s0.ptp.recover(false) } catch (_: Exception) {}
@@ -596,7 +567,9 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     fun props(): String = synchronized(lock) {
         try {
             val s = ensureSessLocked()
-            s.ptp.drainEvents()
+            // Saat live view jalan, nilai setelan sudah ikut diperbarui tiap beberapa frame (GetEvent).
+            // Jangan kirim perintah tambahan: menguras event tiap 2,5 dtk membuat frame tersendat.
+            if (!liveOn) s.ptp.drainEvents()
             propsJsonLocked(s.ptp)
         } catch (e: Exception) {
             if (!liveOn) recoverInPlaceLocked()
