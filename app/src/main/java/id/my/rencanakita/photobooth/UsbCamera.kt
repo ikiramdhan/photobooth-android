@@ -152,6 +152,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private class Sess(val id: Int, val conn: android.hardware.usb.UsbDeviceConnection, val intf: android.hardware.usb.UsbInterface, val ptp: Ptp)
     private var sess: Sess? = null
     private var liveOn = false
+    private var lastEvt = 0L
 
     private fun closeSess() = synchronized(lock) { closeSessLocked() }
 
@@ -309,15 +310,40 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         }
     }
 
+    /** Jalankan satu langkah live view dan catat hasilnya (kode balasan atau pesan error) untuk diagnosa. */
+    private fun liveStep(log: StringBuilder, name: String, f: () -> Int): Int {
+        val t0 = System.currentTimeMillis()
+        return try {
+            val c = f()
+            log.append(name).append('=').append(c.toString(16)).append(' ')
+            c
+        } catch (e: Exception) {
+            log.append(name).append(": ").append(e.message ?: e.javaClass.simpleName).append(" (").append(System.currentTimeMillis() - t0).append("ms) ")
+            -1
+        }
+    }
+
     /** Nyalakan live view (keluaran EVF ke PC). Melempar error bila kamera menolak. */
     private fun liveStartLocked() {
         val s = ensureSessLocked()
         val p = s.ptp
-        try { p.command(0x9151) } catch (_: Exception) {}        // InitiateViewfinder (badan lama; yang baru boleh menolak)
-        try { p.canonSetProp(0xD1B1, 1) } catch (_: Exception) {} // EVF mode: nyala
-        val r = p.canonSetProp(0xD1B0, 2)                         // EVF keluar ke PC
-        if (r != 0x2001) throw java.io.IOException("Kamera menolak live view (0x" + r.toString(16) + "). Pastikan kamera menyala, bukan mode video, dan tidak ada menu terbuka.")
-        liveOn = true
+        val log = StringBuilder()
+        p.readTimeout = 3500
+        try {
+            liveStep(log, "events0") { p.canonAdded(); 0x2001 }
+            liveStep(log, "9151") { p.command(0x9151).code }                   // InitiateViewfinder (badan lama; yang baru boleh menolak)
+            liveStep(log, "evfMode") { p.canonSetProp(0xD1B1, 1) }             // EVF mode: nyala
+            val r = liveStep(log, "evfOut") { p.canonSetProp(0xD1B0, 2) }      // EVF keluar ke PC
+            liveStep(log, "events1") { p.canonAdded(); 0x2001 }
+            if (r != 0x2001) {
+                p.reset()
+                throw java.io.IOException("Kamera menolak live view. Rincian: " + log.toString().trim() + ". Pastikan kamera menyala, bukan mode video, tanpa menu terbuka.")
+            }
+            liveOn = true
+            lastEvt = System.currentTimeMillis()
+        } finally {
+            p.readTimeout = 8000
+        }
     }
 
     private fun liveStopLocked() {
@@ -343,7 +369,13 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     fun liveFrame(dir: java.io.File): String = synchronized(lock) {
         try {
             if (!liveOn || sess == null) return@synchronized err("Live view belum aktif")
-            val (code, jpeg) = sess!!.ptp.canonLiveFrame()
+            val p = sess!!.ptp
+            p.readTimeout = 4000
+            val (code, jpeg) = try {
+                val now = System.currentTimeMillis()
+                if (now - lastEvt > 700) { lastEvt = now; try { p.canonAdded() } catch (_: Exception) { p.reset() } } // kuras event supaya kamera tidak macet
+                p.canonLiveFrame()
+            } finally { p.readTimeout = 8000 }
             if (jpeg == null) {
                 if (code == 0x2001 || code == 0xA102 || code == 0x2019) return@synchronized JSONObject().put("ok", true).put("wait", true).toString()
                 return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")

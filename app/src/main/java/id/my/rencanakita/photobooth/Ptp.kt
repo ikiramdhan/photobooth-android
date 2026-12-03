@@ -15,6 +15,8 @@ class Ptp(
 ) {
     class Reply(val code: Int, val data: ByteArray)
 
+    /** Batas tunggu baca USB (ms). Live view memakai nilai lebih pendek supaya gagalnya cepat dan jelas. */
+    var readTimeout = 8000
     private var tid = 0
     private var pending = ByteArray(1 shl 18)
     private var pLen = 0
@@ -28,7 +30,7 @@ class Ptp(
     private fun fill(n: Int) {
         while (pLen < n) {
             if (pending.size - pLen < 65536) pending = pending.copyOf(maxOf(pending.size * 2, pLen + 65536))
-            val r = conn.bulkTransfer(inEp, pending, pLen, 65536, 8000)
+            val r = conn.bulkTransfer(inEp, pending, pLen, 65536, readTimeout)
             if (r < 0) throw IOException("USB tidak merespons (timeout)")
             pLen += r
         }
