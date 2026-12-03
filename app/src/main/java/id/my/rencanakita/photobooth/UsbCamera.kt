@@ -241,12 +241,16 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
 
     private fun captureInner(dir: java.io.File): String = synchronized(lock) {
         var step = "membuka sesi"
+        val t0 = System.currentTimeMillis()
+        val marks = StringBuilder()
+        fun mark(n: String) { marks.append(n).append('=').append(System.currentTimeMillis() - t0).append("ms ") }
         try {
             val d = firstCanon() ?: return@synchronized err("Kamera Canon tidak terdeteksi. Cek kabel OTG.")
             if (!mgr.hasPermission(d)) return@synchronized err("Izin USB belum diberikan.")
             var s = sess
             if (s == null || s.id != d.deviceId) { closeSessLocked(); s = openSess(d); sess = s }
             val ptp = s.ptp
+            mark("sesi")
             step = "membaca event"
             try { ptp.canonAdded() } catch (_: Exception) {} // buang event lama
             step = "menekan rana"
@@ -257,6 +261,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 r = ptp.command(0x9128, 3, 0)
             }
             try { ptp.command(0x9129, 3) } catch (_: Exception) {}
+            mark("rana")
             if (r.code != 0x2001) return@synchronized err("Kamera tidak bisa menjepret (kode 0x" + r.code.toString(16) + "). Fokus gagal atau kamera sibuk.")
             step = "menunggu foto"
             val deadline = System.currentTimeMillis() + 15000
@@ -266,7 +271,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 for (a in ptp.canonAdded()) {
                     if (a.format == 0x3801 || a.name.uppercase().endsWith(".JPG")) { got = a; break } else sawOther = true
                 }
-                if (got == null) Thread.sleep(150)
+                if (got == null) Thread.sleep(50)
             }
             if (got == null) {
                 return@synchronized err(
@@ -274,13 +279,16 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                     else "Foto dari kamera tidak datang. Pastikan kartu memori terpasang dan kualitas gambar JPEG.",
                 )
             }
+            mark("foto-siap")
             step = "mengunduh foto"
             val obj = ptp.command(0x1009, got.oid)
             if (obj.code != 0x2001 || obj.data.isEmpty()) return@synchronized err("Gagal mengunduh foto dari kamera (0x" + obj.code.toString(16) + ").")
+            mark("unduh")
             try { ptp.command(0x9117, got.oid) } catch (_: Exception) {}
+            mark("hapus")
             dir.mkdirs()
             java.io.File(dir, "last.jpg").writeBytes(obj.data)
-            JSONObject().put("ok", true).put("bytes", obj.data.size).put("name", got.name).toString()
+            JSONObject().put("ok", true).put("bytes", obj.data.size).put("name", got.name).put("timing", marks.toString().trim()).toString()
         } catch (e: Exception) {
             val s0 = sess
             sess = null
