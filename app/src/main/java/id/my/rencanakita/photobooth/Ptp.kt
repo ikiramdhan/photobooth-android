@@ -24,6 +24,8 @@ class Ptp(
             while (ring.size > 300) ring.removeFirst()
         }
         fun dump(): String = synchronized(ring) { ring.joinToString("\n") }
+        /** Ukuran baca per bulkTransfer: 16 KB, batas aman buffer USB Android (sesuai panduan). */
+        const val CHUNK = 16384
     }
 
     /** Batas tunggu baca USB (ms). libgphoto2 memakai 20 dtk untuk operasi normal: kamera bisa lambat menjawab (AF, mirror). */
@@ -44,12 +46,12 @@ class Ptp(
         while (pLen < n) {
             if (pending.size - pLen < 65536) pending = pending.copyOf(maxOf(pending.size * 2, pLen + 65536))
             val t0 = System.currentTimeMillis()
-            var r = conn.bulkTransfer(inEp, pending, pLen, 65536, readTimeout)
+            var r = conn.bulkTransfer(inEp, pending, pLen, CHUNK, readTimeout)
             if (r < 0 && System.currentTimeMillis() - t0 < 300) {
                 // Gagal seketika = endpoint di-stall kamera. Pulihkan sesuai spesifikasi PTP lalu baca lagi sekali.
                 log("baca ditolak seketika (" + (System.currentTimeMillis() - t0) + "ms): stall, dibersihkan")
                 clearStall()
-                r = conn.bulkTransfer(inEp, pending, pLen, 65536, readTimeout)
+                r = conn.bulkTransfer(inEp, pending, pLen, CHUNK, readTimeout)
             }
             if (r < 0) throw IOException("USB tidak merespons (" + (if (System.currentTimeMillis() - t0 < 300) "ditolak" else "timeout") + ")")
             pLen += r
@@ -184,8 +186,8 @@ class Ptp(
     class LiveRaw(val code: Int, val jpeg: ByteArray?, val desc: String)
 
     /** Satu frame live view dari 0x9153: rantai blok [u32 panjang termasuk header][u32 tipe][isi]; tipe 1/11 (dan 9 mode movie) = JPEG. */
-    fun canonLiveFrameRaw(param: Int = 0x00200000): LiveRaw {
-        val r = command(0x9153, param, 0, 0)
+    fun canonLiveFrameRaw(param: Int = 0x00100000): LiveRaw {
+        val r = command(0x9153, param)
         val d = r.data
         val sb = StringBuilder("size=").append(d.size).append(" blok=")
         if (r.code != 0x2001) return LiveRaw(r.code, null, sb.toString())
@@ -208,7 +210,7 @@ class Ptp(
         return LiveRaw(r.code, found, sb.toString().trim())
     }
 
-    fun canonLiveFrame(param: Int = 0x00200000): Pair<Int, ByteArray?> = canonLiveFrameRaw(param).let { Pair(it.code, it.jpeg) }
+    fun canonLiveFrame(param: Int = 0x00100000): Pair<Int, ByteArray?> = canonLiveFrameRaw(param).let { Pair(it.code, it.jpeg) }
 
     fun openSession(): Int {
         tid = 0

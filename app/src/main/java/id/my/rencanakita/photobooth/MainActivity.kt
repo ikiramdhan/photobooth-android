@@ -117,7 +117,7 @@ class MainActivity : Activity() {
         fun liveTest(reqId: String) = liveCall(reqId) { usb.liveTest(java.io.File(cacheDir, "pbcam")) }
 
         @JavascriptInterface
-        fun version(): String = "0.6.1"
+        fun version(): String = "0.7.0"
     }
 
     @SuppressLint("SetJavaScriptEnabled")

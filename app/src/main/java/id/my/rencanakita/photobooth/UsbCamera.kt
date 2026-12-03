@@ -147,7 +147,8 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private var liveFrames = 0
     private var liveWaits = 0
     private var lastKeep = 0L
-    private var liveParam = 0x00200000
+    private var liveParam = 0x00100000
+    private var frameCount = 0
     private var lastHeal = 0L
     @Volatile private var lastFrameAt = 0L
     private var stopAt = 0L
@@ -288,15 +289,16 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             step = "menekan rana"
             // Canon baru menjawab setelah autofokus selesai; di ruangan gelap AF bisa lama, jadi batas tunggunya panjang.
             ptp.readTimeout = 20000
+            // Urutan rana sesuai panduan: tekan setengah (AF) -> 250 ms -> tekan penuh -> 100 ms -> lepas penuh -> lepas setengah.
             var r: Ptp.Reply
             try {
-                r = ptp.command(0x9128, 3, 0)
-                if (r.code != 0x2001) {
-                    try { ptp.command(0x9129, 3) } catch (_: Exception) {}
-                    Thread.sleep(500)
-                    r = ptp.command(0x9128, 3, 0)
-                }
-                try { ptp.command(0x9129, 3) } catch (_: Exception) {}
+                val half = ptp.command(0x9128, 1, 0)
+                Thread.sleep(250)
+                r = ptp.command(0x9128, 2, 0)
+                Thread.sleep(100)
+                try { ptp.command(0x9129, 2) } catch (_: Exception) {}
+                try { ptp.command(0x9129, 1) } catch (_: Exception) {}
+                if (half.code != 0x2001 && r.code == 0x2001) Ptp.log("tekan setengah dijawab 0x" + Integer.toHexString(half.code))
             } finally { ptp.readTimeout = 20000 }
             mark("rana")
             if (r.code != 0x2001) return@synchronized err("Kamera tidak bisa menjepret (kode 0x" + r.code.toString(16) + "). Fokus gagal atau kamera sibuk.")
@@ -427,6 +429,10 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         // Properti mode EVF: libgphoto2 memakai 0xD1B1; beberapa aplikasi Android memakai 0xD1B3. Pakai yang dilaporkan kamera.
         val modeProp = if (p.props.containsKey(0xD1B1)) 0xD1B1 else if (p.props.containsKey(0xD1B3)) 0xD1B3 else 0
         if (modeProp != 0 && p.props[modeProp] != 1) liveStep(log, "mode" + modeProp.toString(16)) { setPropRetry(p, modeProp, 1) }
+        // Panduan: SaveTo (0xD11C) = 3 (kartu + host) sebelum live view, hanya bila nilai itu ada di daftar pilihan kamera.
+        val saveTo = p.props[0xD11C]
+        val saveAvail = p.avail[0xD11C]
+        if (saveTo != null && saveTo != 3 && (saveAvail == null || saveAvail.contains(3))) liveStep(log, "saveTo3") { setPropRetry(p, 0xD11C, 3) }
         val cur = p.props[0xD1B0] ?: 0
         val r = if (cur and 2 != 0) 0x2001 else liveStep(log, "evfOut") { setPropRetry(p, 0xD1B0, 2) }
         if ((r == 0x2003 || r == 0x2002 || r == -1) && !retried) {
@@ -486,21 +492,17 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             // Pulihkan sendiri hanya bila kamera melaporkan keluaran EVF ke PC mati, paling sering tiap 5 dtk.
             val out = p.props[0xD1B0]
             if (out != null && out and 2 == 0 && System.currentTimeMillis() - lastHeal > 5000) { lastHeal = System.currentTimeMillis(); setPropRetry(p, 0xD1B0, 2) }
-            val t0 = System.currentTimeMillis()
-            var tryN = 0
-            var code: Int
-            var jpeg: ByteArray?
-            while (true) {
-                p.drainEvents()
-                val fr = p.canonLiveFrame(liveParam)
-                code = fr.first; jpeg = fr.second
-                if (jpeg != null) break
-                if (code == 0x2003 || code == 0x2002) break
-                if (code != 0xA102 && code != 0x2019 && code != 0x2001) break
-                if (System.currentTimeMillis() - t0 > 3000) break
-                tryN++
-                Thread.sleep((tryN * 5).toLong())
+            // Ritme sesuai panduan: satu permintaan 0x9153 per panggilan (halaman memberi jeda ~25 ms),
+            // GetEvent hanya tiap 15 permintaan atau 500 ms, tidak sebelum setiap frame.
+            frameCount++
+            val now = System.currentTimeMillis()
+            if (frameCount >= 15 || now - lastEvt > 500) {
+                frameCount = 0; lastEvt = now
+                try { p.pollEvents() } catch (e: java.io.IOException) { throw e }
             }
+            val fr = p.canonLiveFrame(liveParam)
+            val code: Int = fr.first
+            val jpeg: ByteArray? = fr.second
             if (jpeg == null) {
                 liveErr = "kamera belum mengirim gambar (kode 0x" + code.toString(16) + ")"
                 if (code == 0x2003 || code == 0x2002) {
@@ -635,7 +637,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             }
             out.put("sesudahStart", "D1B0=${hx(0xD1B0)} D1B1=${hx(0xD1B1)} D1B3=${hx(0xD1B3)}")
             var okParam = 0
-            for (param in intArrayOf(0x00200000, 0x00100000)) {
+            for (param in intArrayOf(0x00100000, 0x00200000)) {
                 for (i in 0 until 10) {
                     val t0 = System.currentTimeMillis()
                     val line = try {
@@ -663,11 +665,12 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                     i++
                     val t0 = System.currentTimeMillis()
                     try {
-                        p.drainEvents()
+                        // Ritme sama dengan booth (panduan): GetEvent tiap 15 permintaan, jeda 25 ms tiap frame.
+                        if (i % 15 == 0) p.pollEvents()
                         val r = p.canonLiveFrameRaw(okParam)
                         val ms = System.currentTimeMillis() - t0
                         if (ms > maxMs) maxMs = ms
-                        if (r.jpeg != null) okN++ else { waitN++; Thread.sleep(30) }
+                        if (r.jpeg != null) { okN++; Thread.sleep(25) } else { waitN++; Thread.sleep(30) }
                         if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("detik " + (t0 - tStart) / 1000 + " kode=" + Integer.toHexString(r.code) + " (berhenti)"); break }
                     } catch (e: Exception) {
                         steps.put("detik " + (t0 - tStart) / 1000.0 + " GAGAL: " + e.message + " (frame ok sebelumnya: $okN)")
