@@ -153,6 +153,9 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private var sess: Sess? = null
     private var liveOn = false
     private var lastEvt = 0L
+    private var liveErr = ""
+    private var liveFails = 0
+    private var liveFrames = 0
 
     private fun closeSess() = synchronized(lock) { closeSessLocked() }
 
@@ -341,6 +344,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             }
             liveOn = true
             lastEvt = System.currentTimeMillis()
+            liveErr = ""; liveFails = 0; liveFrames = 0
         } finally {
             p.readTimeout = 8000
         }
@@ -368,26 +372,36 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     /** Ambil satu frame live view dan simpan ke dir/live.jpg. {ok, wait?:true} bila kamera belum siap. */
     fun liveFrame(dir: java.io.File): String = synchronized(lock) {
         try {
-            if (!liveOn || sess == null) return@synchronized err("Live view belum aktif")
+            if (!liveOn || sess == null) {
+                return@synchronized err("Live view belum aktif" + if (liveErr.isNotEmpty()) ". Penyebab: $liveErr" else "")
+            }
             val p = sess!!.ptp
-            p.readTimeout = 4000
+            p.readTimeout = if (liveFrames == 0) 9000 else 4000   // frame pertama butuh waktu: cermin kamera naik dulu
             val (code, jpeg) = try {
                 val now = System.currentTimeMillis()
                 if (now - lastEvt > 700) { lastEvt = now; try { p.canonAdded() } catch (_: Exception) { p.reset() } } // kuras event supaya kamera tidak macet
                 p.canonLiveFrame()
             } finally { p.readTimeout = 8000 }
             if (jpeg == null) {
-                if (code == 0x2001 || code == 0xA102 || code == 0x2019) return@synchronized JSONObject().put("ok", true).put("wait", true).toString()
+                liveErr = "kamera belum mengirim gambar (kode 0x" + code.toString(16) + ")"
+                if (code == 0x2001 || code == 0xA102 || code == 0x2019) {
+                    return@synchronized JSONObject().put("ok", true).put("wait", true).put("note", liveErr).toString()
+                }
                 return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")
             }
             dir.mkdirs()
             val tmp = java.io.File(dir, "live.tmp")
             tmp.writeBytes(jpeg)
             tmp.renameTo(java.io.File(dir, "live.jpg"))
+            liveFails = 0; liveFrames++
             JSONObject().put("ok", true).put("bytes", jpeg.size).toString()
         } catch (e: Exception) {
-            dropSessLocked()
-            err("(frame live view) " + (e.message ?: e.javaClass.simpleName))
+            val msg = e.message ?: e.javaClass.simpleName
+            liveErr = "frame ke-" + (liveFrames + 1) + ": " + msg
+            liveFails++
+            try { sess?.ptp?.reset() } catch (_: Exception) {}
+            if (liveFails >= 3) dropSessLocked()   // baru dibuang setelah gagal 3x berturut-turut
+            err("(frame live view) $msg")
         }
     }
 
