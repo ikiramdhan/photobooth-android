@@ -151,12 +151,18 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private val lock = Any()
     private class Sess(val id: Int, val conn: android.hardware.usb.UsbDeviceConnection, val intf: android.hardware.usb.UsbInterface, val ptp: Ptp)
     private var sess: Sess? = null
+    private var liveOn = false
 
     private fun closeSess() = synchronized(lock) { closeSessLocked() }
 
     private fun closeSessLocked() {
         val s = sess ?: return
         sess = null
+        if (liveOn) {
+            liveOn = false
+            try { s.ptp.canonSetProp(0xD1B0, 0) } catch (_: Exception) {}
+            try { s.ptp.command(0x9152) } catch (_: Exception) {}
+        }
         try { s.ptp.command(0x9114, 0) } catch (_: Exception) {}
         try { s.ptp.closeSession() } catch (_: Exception) {}
         try { s.conn.releaseInterface(s.intf) } catch (_: Exception) {}
@@ -219,6 +225,17 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
      * Panggil dari thread latar. Mengembalikan JSON {ok, bytes, name} atau {ok:false, error}.
      */
     fun capture(dir: java.io.File): String = synchronized(lock) {
+        // Live view dimatikan dulu supaya rana normal, lalu dinyalakan lagi setelah foto tiba.
+        val wasLive = liveOn
+        if (wasLive) liveStopLocked()
+        val r = captureInner(dir)
+        if (wasLive) {
+            try { liveStartLocked() } catch (_: Exception) {}
+        }
+        r
+    }
+
+    private fun captureInner(dir: java.io.File): String = synchronized(lock) {
         var step = "membuka sesi"
         try {
             val d = firstCanon() ?: return@synchronized err("Kamera Canon tidak terdeteksi. Cek kabel OTG.")
@@ -270,5 +287,80 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             }
             err("(" + step + ") " + (e.message ?: e.javaClass.simpleName))
         }
+    }
+
+    // ================= Live view =================
+    private fun ensureSessLocked(): Sess {
+        val d = firstCanon() ?: throw java.io.IOException("Kamera Canon tidak terdeteksi. Cek kabel OTG.")
+        if (!mgr.hasPermission(d)) throw java.io.IOException("Izin USB belum diberikan.")
+        var s = sess
+        if (s == null || s.id != d.deviceId) { closeSessLocked(); s = openSess(d); sess = s }
+        return s
+    }
+
+    private fun dropSessLocked() {
+        val s0 = sess
+        sess = null
+        liveOn = false
+        if (s0 != null) {
+            try { s0.ptp.recover(false) } catch (_: Exception) {}
+            try { s0.conn.releaseInterface(s0.intf) } catch (_: Exception) {}
+            try { s0.conn.close() } catch (_: Exception) {}
+        }
+    }
+
+    /** Nyalakan live view (keluaran EVF ke PC). Melempar error bila kamera menolak. */
+    private fun liveStartLocked() {
+        val s = ensureSessLocked()
+        val p = s.ptp
+        try { p.command(0x9151) } catch (_: Exception) {}        // InitiateViewfinder (badan lama; yang baru boleh menolak)
+        try { p.canonSetProp(0xD1B1, 1) } catch (_: Exception) {} // EVF mode: nyala
+        val r = p.canonSetProp(0xD1B0, 2)                         // EVF keluar ke PC
+        if (r != 0x2001) throw java.io.IOException("Kamera menolak live view (0x" + r.toString(16) + "). Pastikan kamera menyala, bukan mode video, dan tidak ada menu terbuka.")
+        liveOn = true
+    }
+
+    private fun liveStopLocked() {
+        val s = sess
+        if (s != null && liveOn) {
+            try { s.ptp.canonSetProp(0xD1B0, 0) } catch (_: Exception) {}
+            try { s.ptp.command(0x9152) } catch (_: Exception) {}
+        }
+        liveOn = false
+    }
+
+    fun liveStart(): String = synchronized(lock) {
+        try {
+            if (!liveOn) liveStartLocked()
+            JSONObject().put("ok", true).toString()
+        } catch (e: Exception) {
+            dropSessLocked()
+            err("(live view) " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    /** Ambil satu frame live view dan simpan ke dir/live.jpg. {ok, wait?:true} bila kamera belum siap. */
+    fun liveFrame(dir: java.io.File): String = synchronized(lock) {
+        try {
+            if (!liveOn || sess == null) return@synchronized err("Live view belum aktif")
+            val (code, jpeg) = sess!!.ptp.canonLiveFrame()
+            if (jpeg == null) {
+                if (code == 0x2001 || code == 0xA102 || code == 0x2019) return@synchronized JSONObject().put("ok", true).put("wait", true).toString()
+                return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")
+            }
+            dir.mkdirs()
+            val tmp = java.io.File(dir, "live.tmp")
+            tmp.writeBytes(jpeg)
+            tmp.renameTo(java.io.File(dir, "live.jpg"))
+            JSONObject().put("ok", true).put("bytes", jpeg.size).toString()
+        } catch (e: Exception) {
+            dropSessLocked()
+            err("(frame live view) " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    fun liveStop(): String = synchronized(lock) {
+        try { liveStopLocked() } catch (_: Exception) {}
+        JSONObject().put("ok", true).toString()
     }
 }

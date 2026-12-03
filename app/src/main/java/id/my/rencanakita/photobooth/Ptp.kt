@@ -62,7 +62,10 @@ class Ptp(
     fun reset() { pLen = 0 }
 
     /** Kirim satu perintah, lalu baca data (kalau ada) sampai balasan akhir. */
-    fun command(code: Int, vararg params: Int): Reply {
+    fun command(code: Int, vararg params: Int): Reply = commandX(code, null, *params)
+
+    /** Seperti command, tetapi bisa mengirim data tambahan (fase data dari host ke kamera). */
+    fun commandX(code: Int, payload: ByteArray?, vararg params: Int): Reply {
         val len = 12 + 4 * params.size
         val bb = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN)
         bb.putInt(len)
@@ -74,15 +77,52 @@ class Ptp(
         var w = conn.bulkTransfer(outEp, out, out.size, 3000)
         if (w < 0) { recover(true); w = conn.bulkTransfer(outEp, out, out.size, 3000) }
         if (w < 0) throw IOException("Gagal mengirim perintah ke kamera (0x" + code.toString(16) + "). Matikan lalu nyalakan kamera, colok ulang kabel")
+        if (payload != null) {
+            val dl = 12 + payload.size
+            val db = ByteBuffer.allocate(dl).order(ByteOrder.LITTLE_ENDIAN)
+            db.putInt(dl)
+            db.putShort(2) // jenis: data
+            db.putShort(code.toShort())
+            db.putInt(tid)
+            db.put(payload)
+            val dw = conn.bulkTransfer(outEp, db.array(), dl, 3000)
+            if (dw < 0) throw IOException("Gagal mengirim data ke kamera (0x" + code.toString(16) + ")")
+        }
         val data = java.io.ByteArrayOutputStream()
         while (true) {
-            val (type, c, payload) = nextContainer()
+            val (type, c, pl) = nextContainer()
             when (type) {
-                2 -> data.write(payload)
+                2 -> data.write(pl)
                 3 -> { tid++; return Reply(c, data.toByteArray()) }
                 else -> {}
             }
         }
+    }
+
+    // ---- Live view Canon EOS ----
+    /** Ubah properti perangkat Canon EOS (0x9110): data = [ukuran, kode properti, nilai]. */
+    fun canonSetProp(prop: Int, value: Int): Int {
+        val bb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(12); bb.putInt(prop); bb.putInt(value)
+        return commandX(0x9110, bb.array()).code
+    }
+
+    /** Satu frame live view (JPEG) dari 0x9153. Pasangan (kode balasan, JPEG atau null bila belum siap). */
+    fun canonLiveFrame(): Pair<Int, ByteArray?> {
+        val r = command(0x9153, 0x00200000)
+        if (r.code != 0x2001) return Pair(r.code, null)
+        val d = r.data
+        var s = -1
+        for (i in 0 until d.size - 3) {
+            if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD8.toByte() && d[i + 2] == 0xFF.toByte()) { s = i; break }
+        }
+        if (s < 0) return Pair(r.code, null)
+        var e = -1
+        for (i in d.size - 2 downTo s + 2) {
+            if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD9.toByte()) { e = i + 2; break }
+        }
+        if (e < 0) return Pair(r.code, null)
+        return Pair(r.code, d.copyOfRange(s, e))
     }
 
     fun openSession(): Int {

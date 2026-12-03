@@ -17,7 +17,7 @@ Di booth: Pengaturan, lalu "Diagnosa kamera USB". Colok kamera, tekan Izinkan, l
 
 1. Deteksi USB dan izin (ada).
 2. Baca info kamera lewat PTP (ada, eksperimental).
-3. Jepret dari tablet dan ambil foto.
-4. Pratinjau langsung.
+3. Jepret dari tablet dan ambil foto (ada).
+4. Pratinjau langsung (live view) dari Canon (ada, eksperimental; jatuh ke kamera tablet bila gagal).
 
 Build otomatis lewat GitHub Actions pada setiap push ke `main`.

@@ -67,8 +67,30 @@ class MainActivity : Activity() {
             }.start()
         }
 
+        /** Live view Canon: hasil dikirim ke window.onPBLive(reqId, json); frame terbaru ada di /__pbcam/live.jpg. */
         @JavascriptInterface
-        fun version(): String = "0.2.3"
+        fun liveStart(reqId: String) = liveCall(reqId) { usb.liveStart() }
+
+        @JavascriptInterface
+        fun liveFrame(reqId: String) = liveCall(reqId) { usb.liveFrame(java.io.File(cacheDir, "pbcam")) }
+
+        @JavascriptInterface
+        fun liveStop(reqId: String) = liveCall(reqId) { usb.liveStop() }
+
+        private fun liveCall(reqId: String, work: () -> String) {
+            Thread {
+                val json = work()
+                runOnUiThread {
+                    web.evaluateJavascript(
+                        "window.onPBLive && window.onPBLive(" + org.json.JSONObject.quote(reqId) + "," + json + ")",
+                        null,
+                    )
+                }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun version(): String = "0.3.0"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -101,8 +123,8 @@ class MainActivity : Activity() {
             /** Sajikan foto kamera dari berkas lokal sebagai https://HOST/__pbcam/last.jpg (satu origin dengan booth). */
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
                 val u = request.url
-                if (u.scheme == "https" && u.host == HOST && u.path == "/__pbcam/last.jpg") {
-                    val f = java.io.File(cacheDir, "pbcam/last.jpg")
+                if (u.scheme == "https" && u.host == HOST && (u.path == "/__pbcam/last.jpg" || u.path == "/__pbcam/live.jpg")) {
+                    val f = java.io.File(cacheDir, "pbcam/" + u.path!!.substringAfterLast('/'))
                     if (f.isFile) {
                         val r = android.webkit.WebResourceResponse("image/jpeg", null, java.io.FileInputStream(f))
                         r.responseHeaders = mapOf("Cache-Control" to "no-store")
