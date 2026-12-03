@@ -448,6 +448,12 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         if (r != 0x2001) {
             throw java.io.IOException("Kamera menolak live view. Rincian: " + log.toString().trim() + ". Pastikan Wi-Fi kamera Disable, LV func. setting Enable, bukan mode video, tanpa menu terbuka.")
         }
+        // AF method live view (0xD1BA, LvAfSystem di libgphoto2): 2 = deteksi wajah+pelacakan, berat untuk DIGIC 7.
+        // Ganti ke 1 (Live / FlexiZone-Single) bila kamera mengizinkan. Exposure simulation (0xD1B7) hanya dicatat.
+        val af = p.props[0xD1BA]
+        val afAvail = p.avail[0xD1BA]
+        if (af == 2 && (afAvail == null || afAvail.contains(1))) liveStep(log, "afLive") { setPropRetry(p, 0xD1BA, 1) }
+        log.append("AF=").append(p.props[0xD1BA]?.toString(16) ?: "-").append(" expoSim=").append(p.props[0xD1B7]?.toString(16) ?: "-").append(' ')
         try { p.drainEvents() } catch (_: Exception) {}
         Ptp.log("live view nyala: " + log.toString().trim())
         liveOn = true
@@ -499,11 +505,11 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             // Pulihkan sendiri hanya bila kamera melaporkan keluaran EVF ke PC mati, paling sering tiap 5 dtk.
             val out = p.props[0xD1B0]
             if (out != null && out and 2 == 0 && System.currentTimeMillis() - lastHeal > 5000) { lastHeal = System.currentTimeMillis(); setPropRetry(p, 0xD1B0, 2) }
-            // Ritme sesuai panduan: satu permintaan 0x9153 per panggilan (halaman memberi jeda ~25 ms),
-            // GetEvent hanya tiap 15 permintaan atau 500 ms, tidak sebelum setiap frame.
+            // Satu permintaan 0x9153 per panggilan; satu GetEvent tiap 3 frame / 150 ms agar antrean event kamera
+            // tidak menahan 0x9153 (bukan dikuras berulang sebelum tiap frame, yang dulu membuat kamera macet).
             frameCount++
             val now = System.currentTimeMillis()
-            if (frameCount >= 15 || now - lastEvt > 500) {
+            if (frameCount >= 3 || now - lastEvt > 150) {
                 frameCount = 0; lastEvt = now
                 try { p.pollEvents() } catch (e: java.io.IOException) { throw e }
             }
