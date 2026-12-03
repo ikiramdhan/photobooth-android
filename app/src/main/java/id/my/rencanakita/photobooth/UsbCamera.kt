@@ -357,6 +357,14 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             liveStep(log, "evfMode") { p.canonSetProp(0xD1B1, 1) }             // EVF mode: nyala
             val r = liveStep(log, "evfOut") { p.canonSetProp(0xD1B0, 2) }      // EVF keluar ke PC
             liveStep(log, "events1") { p.pollEvents(); 0x2001 }
+            if (r == 0x2003 || r == 0x2002) {
+                // Sesi lama sudah mati di kamera: buang dan mulai dari awal sekali lagi.
+                p.readTimeout = 8000
+                dropSessLocked()
+                val s2 = ensureSessLocked()
+                val r2 = liveStep(log, "evfOut2") { s2.ptp.canonSetProp(0xD1B1, 1); s2.ptp.canonSetProp(0xD1B0, 2) }
+                if (r2 == 0x2001) { liveOn = true; lastEvt = System.currentTimeMillis(); liveErr = ""; liveFails = 0; liveFrames = 0; liveWaits = 0; return }
+            }
             if (r != 0x2001) {
                 p.reset()
                 throw java.io.IOException("Kamera menolak live view. Rincian: " + log.toString().trim() + ". Pastikan kamera menyala, bukan mode video, tanpa menu terbuka.")
@@ -407,6 +415,12 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                     // Terlalu lama tanpa gambar: minta ulang keluaran EVF ke PC (kamera kadang mematikannya sendiri).
                     if (++liveWaits > 40) { liveWaits = 0; try { p.canonSetProp(0xD1B0, 2) } catch (_: Exception) { p.drain() } }
                     return@synchronized JSONObject().put("ok", true).put("wait", true).put("note", liveErr).toString()
+                }
+                if (code == 0x2003 || code == 0x2002) {
+                    // Sesi ditutup kamera (mis. setelah tidur atau diputus): buka sesi baru dan nyalakan live view lagi.
+                    dropSessLocked()
+                    liveStartLocked()
+                    return@synchronized JSONObject().put("ok", true).put("wait", true).put("note", "sesi dibuka ulang").toString()
                 }
                 return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")
             }
@@ -461,10 +475,12 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         try {
             val code = PROP_KEYS[key] ?: return@synchronized err("Setelan tidak dikenal: $key")
             val s = ensureSessLocked()
-            val r = s.ptp.canonSetProp(code, value)
+            var r = s.ptp.canonSetProp(code, value)
+            if (r == 0x2003 || r == 0x2002) { val wasLive = liveOn; dropSessLocked(); val s2 = ensureSessLocked(); r = s2.ptp.canonSetProp(code, value); if (wasLive) try { liveStartLocked() } catch (_: Exception) {} }
             if (r != 0x2001) return@synchronized err("Kamera menolak mengubah setelan (0x" + r.toString(16) + "). Untuk aperture dan shutter, putar dial kamera ke M.")
-            try { Thread.sleep(120); s.ptp.pollEvents() } catch (_: Exception) {}
-            propsJsonLocked(s.ptp)
+            val sx = sess ?: s
+            try { Thread.sleep(120); sx.ptp.pollEvents() } catch (_: Exception) {}
+            propsJsonLocked(sx.ptp)
         } catch (e: Exception) {
             err("(ubah setelan) " + (e.message ?: e.javaClass.simpleName))
         }
