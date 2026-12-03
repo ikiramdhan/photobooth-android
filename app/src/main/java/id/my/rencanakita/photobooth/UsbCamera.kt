@@ -147,7 +147,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private var liveFrames = 0
     private var liveWaits = 0
     private var lastKeep = 0L
-    private var liveParam = 0x00100000
+    private var liveParam = 0x00200000
     private var frameCount = 0
     private var lastHeal = 0L
     @Volatile private var lastFrameAt = 0L
@@ -637,7 +637,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             }
             out.put("sesudahStart", "D1B0=${hx(0xD1B0)} D1B1=${hx(0xD1B1)} D1B3=${hx(0xD1B3)}")
             var okParam = 0
-            for (param in intArrayOf(0x00100000, 0x00200000)) {
+            for (param in intArrayOf(0x00200000, 0x00100000)) {
                 for (i in 0 until 10) {
                     val t0 = System.currentTimeMillis()
                     val line = try {
@@ -655,30 +655,34 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
                 if (okParam != 0) break
             }
-            // Ketahanan: ambil frame terus selama 15 dtk (seperti pemakaian di booth), catat tiap 3 dtk dan di mana kamera berhenti.
+            // Ketahanan + kecepatan: 7,5 dtk per parameter dengan ritme booth, pilih yang fps-nya paling tinggi.
             if (okParam != 0) {
-                var okN = 0; var waitN = 0; var maxMs = 0L
-                val tStart = System.currentTimeMillis()
-                var nextMark = tStart + 3000
-                var i = 0
-                while (System.currentTimeMillis() - tStart < 15000) {
-                    i++
-                    val t0 = System.currentTimeMillis()
-                    try {
-                        // Ritme sama dengan booth (panduan): GetEvent tiap 15 permintaan, jeda 25 ms tiap frame.
-                        if (i % 15 == 0) p.pollEvents()
-                        val r = p.canonLiveFrameRaw(okParam)
-                        val ms = System.currentTimeMillis() - t0
-                        if (ms > maxMs) maxMs = ms
-                        if (r.jpeg != null) { okN++; Thread.sleep(25) } else { waitN++; Thread.sleep(30) }
-                        if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("detik " + (t0 - tStart) / 1000 + " kode=" + Integer.toHexString(r.code) + " (berhenti)"); break }
-                    } catch (e: Exception) {
-                        steps.put("detik " + (t0 - tStart) / 1000.0 + " GAGAL: " + e.message + " (frame ok sebelumnya: $okN)")
-                        break
+                var best = okParam; var bestFps = -1.0
+                for (param in intArrayOf(0x00200000, 0x00100000)) {
+                    var okN = 0; var waitN = 0; var maxMs = 0L; var failed = false
+                    val tStart = System.currentTimeMillis()
+                    var i = 0
+                    while (System.currentTimeMillis() - tStart < 7500) {
+                        i++
+                        val t0 = System.currentTimeMillis()
+                        try {
+                            if (i % 15 == 0) p.pollEvents()
+                            val r = p.canonLiveFrameRaw(param)
+                            val ms = System.currentTimeMillis() - t0
+                            if (ms > maxMs) maxMs = ms
+                            if (r.jpeg != null) { okN++; Thread.sleep(25) } else { waitN++; Thread.sleep(15) }
+                            if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("p=" + Integer.toHexString(param) + " kode=" + Integer.toHexString(r.code) + " (berhenti)"); failed = true; break }
+                        } catch (e: Exception) {
+                            steps.put("p=" + Integer.toHexString(param) + " GAGAL: " + e.message + " (frame ok: $okN)"); failed = true; break
+                        }
                     }
-                    if (System.currentTimeMillis() >= nextMark) { nextMark += 3000; steps.put("detik " + (System.currentTimeMillis() - tStart) / 1000 + ": frame=$okN belum-siap=$waitN maks=${maxMs}ms") }
+                    val dur = System.currentTimeMillis() - tStart
+                    val fps = okN * 1000.0 / maxOf(1L, dur)
+                    steps.put("p=" + Integer.toHexString(param) + ": " + String.format(java.util.Locale.US, "%.1f", fps) + " fps, frame=$okN belum-siap=$waitN maks=${maxMs}ms dalam ${dur}ms")
+                    if (!failed && fps > bestFps) { bestFps = fps; best = param }
                 }
-                out.put("beruntun", "frame=$okN belum-siap=$waitN dalam ${System.currentTimeMillis() - tStart}ms")
+                okParam = best
+                out.put("beruntun", "dipilih p=" + Integer.toHexString(best) + " " + String.format(java.util.Locale.US, "%.1f", bestFps) + " fps")
             }
             if (okParam != 0) liveParam = okParam
             if (!wasLive) liveStopLocked()
