@@ -127,6 +127,12 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 .put("evfOutput_D1B0", p.props[0xD1B0]?.let { String.format("%x", it) } ?: "belum dilaporkan")
                 .put("evfMode_D1B1", p.props[0xD1B1]?.let { String.format("%x", it) } ?: "belum dilaporkan")
                 .put("prop_D1B3", p.props[0xD1B3]?.let { String.format("%x", it) } ?: "belum dilaporkan")
+                .put("expoSim_D1B7", p.props[0xD1B7]?.let { String.format("%x", it) } ?: "belum dilaporkan")
+                .put("expoSim_D1B7_pilihan", p.avail[0xD1B7]?.joinToString(",") { Integer.toHexString(it) } ?: "-")
+                .put("afMethod_D1BA", p.props[0xD1BA]?.let { String.format("%x", it) } ?: "belum dilaporkan")
+                .put("afMethod_D1BA_pilihan", p.avail[0xD1BA]?.joinToString(",") { Integer.toHexString(it) } ?: "-")
+                .put("simpanKe_D11C", p.props[0xD11C]?.let { String.format("%x", it) } ?: "belum dilaporkan")
+                .put("simpanKe_D11C_pilihan", p.avail[0xD11C]?.joinToString(",") { Integer.toHexString(it) } ?: "-")
                 .put("reportedProps", pk)
                 .put("operations", ops)
                 .toString()
@@ -693,7 +699,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                             val r = p.canonLiveFrameRaw(param)
                             val ms = System.currentTimeMillis() - t0
                             if (ms > maxMs) maxMs = ms
-                            if (r.jpeg != null) { okN++; Thread.sleep(25) } else { waitN++; Thread.sleep(15) }
+                            if (r.jpeg != null) { okN++; Thread.sleep(25) } else { waitN++; Thread.sleep(40) }
                             if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("p=" + Integer.toHexString(param) + " kode=" + Integer.toHexString(r.code) + " (berhenti)"); failed = true; break }
                         } catch (e: Exception) {
                             steps.put("p=" + Integer.toHexString(param) + " GAGAL: " + e.message + " (frame ok: $okN)"); failed = true; break

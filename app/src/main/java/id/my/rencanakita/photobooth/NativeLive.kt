@@ -69,7 +69,7 @@ class NativeLive(
                 }
                 sleep(200); continue
             }
-            if (o.optBoolean("wait")) { sleep(10); continue }
+            if (o.optBoolean("wait")) { sleep(40); continue }   // jeda 30-50 ms saat kamera belum siap agar endpoint USB tidak di-stall
             fails = 0
             val buf = usb.lastJpeg ?: continue
             latest.set(Frame(buf, usb.lastOff, usb.lastLen, usb.lastUsbMs))
