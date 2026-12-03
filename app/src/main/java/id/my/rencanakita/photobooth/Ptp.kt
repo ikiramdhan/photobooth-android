@@ -149,24 +149,43 @@ class Ptp(
     // ---- Ekstensi Canon EOS ----
     class Added(val oid: Int, val format: Int, val name: String)
 
-    /** Baca event Canon (0x9116) dan ambil objek baru yang tercatat. */
-    fun canonAdded(): List<Added> {
+    /** Nilai properti Canon terakhir (kode properti -> nilai) dan daftar nilai yang diizinkan, dari event 0x9116. */
+    val props = HashMap<Int, Int>()
+    val avail = HashMap<Int, IntArray>()
+    private val addedQueue = ArrayList<Added>()
+
+    /** Baca event Canon (0x9116): catat objek baru ke antrean dan perbarui properti. */
+    fun pollEvents() {
         val r = command(0x9116)
         val d = r.data
-        val out = ArrayList<Added>()
         var o = 0
         while (o + 8 <= d.size) {
             val sz = u32(d, o)
             val t = u32(d, o + 4)
             if (sz < 8 || o + sz > d.size) break
-            if ((t == 0xC181 || t == 0xC1A7) && o + 40 < d.size) {
-                val nameOff = o + if (t == 0xC181) 32 else 40
-                var e = nameOff
-                while (e < o + sz && d[e].toInt() != 0) e++
-                out.add(Added(u32(d, o + 8), u16(d, o + 16), String(d, nameOff, maxOf(0, e - nameOff), Charsets.US_ASCII)))
+            when (t) {
+                0xC181, 0xC1A7 -> if (o + 40 < d.size) {
+                    val nameOff = o + if (t == 0xC181) 32 else 40
+                    var e = nameOff
+                    while (e < o + sz && d[e].toInt() != 0) e++
+                    addedQueue.add(Added(u32(d, o + 8), u16(d, o + 16), String(d, nameOff, maxOf(0, e - nameOff), Charsets.US_ASCII)))
+                }
+                0xC189 -> if (sz >= 16) props[u32(d, o + 8)] = u32(d, o + 12)          // PropValueChanged
+                0xC18A -> if (sz >= 20) {                                               // AvailListChanged
+                    val prop = u32(d, o + 8)
+                    val n = u32(d, o + 16)
+                    if (n in 0..512 && o + 20 + n * 4 <= o + sz) avail[prop] = IntArray(n) { u32(d, o + 20 + it * 4) }
+                }
             }
             o += sz
         }
+    }
+
+    /** Ambil (dan kosongkan) objek baru yang tercatat sejak terakhir dipanggil. */
+    fun canonAdded(): List<Added> {
+        pollEvents()
+        val out = ArrayList(addedQueue)
+        addedQueue.clear()
         return out
     }
 

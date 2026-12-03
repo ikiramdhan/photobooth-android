@@ -29,6 +29,7 @@ class MainActivity : Activity() {
 
     private lateinit var web: WebView
     private lateinit var usb: UsbCamera
+    @Volatile private var remoteOn = false
 
     /** Jembatan JavaScript. Hanya dipakai oleh halaman dari situs sendiri dan halaman diagnosa. */
     inner class Bridge {
@@ -89,8 +90,26 @@ class MainActivity : Activity() {
             }.start()
         }
 
+        /** Setelan eksposur Canon: hasil ke window.onPBLive(reqId, json). */
         @JavascriptInterface
-        fun version(): String = "0.3.4"
+        fun props(reqId: String) = liveCall(reqId) { usb.props() }
+
+        @JavascriptInterface
+        fun setProp(reqId: String, key: String, value: Int) = liveCall(reqId) { usb.setProp(key, value) }
+
+        /** Pemicu dari tombol rana kamera. */
+        @JavascriptInterface
+        fun shotArm(reqId: String) = liveCall(reqId) { usb.shotArm() }
+
+        @JavascriptInterface
+        fun shotPoll(reqId: String) = liveCall(reqId) { usb.shotPoll(java.io.File(cacheDir, "pbcam")) }
+
+        /** Bila aktif, tombol volume (remote Bluetooth biasanya mengirim Volume Naik) diteruskan ke halaman sebagai event 'pb-remote'. */
+        @JavascriptInterface
+        fun setRemote(on: Boolean) { remoteOn = on }
+
+        @JavascriptInterface
+        fun version(): String = "0.4.0"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -215,6 +234,19 @@ class MainActivity : Activity() {
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
         }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val k = event.keyCode
+        val isRemoteKey = k == android.view.KeyEvent.KEYCODE_VOLUME_UP || k == android.view.KeyEvent.KEYCODE_VOLUME_DOWN ||
+            k == android.view.KeyEvent.KEYCODE_CAMERA || k == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+        if (remoteOn && isRemoteKey) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                web.evaluateJavascript("window.dispatchEvent(new Event('pb-remote'))", null)
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     @Deprecated("Deprecated in Java")

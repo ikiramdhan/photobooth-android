@@ -352,11 +352,11 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         val log = StringBuilder()
         p.readTimeout = 3500
         try {
-            liveStep(log, "events0") { p.canonAdded(); 0x2001 }
+            liveStep(log, "events0") { p.pollEvents(); 0x2001 }
             liveStep(log, "9151") { p.command(0x9151).code }                   // InitiateViewfinder (badan lama; yang baru boleh menolak)
             liveStep(log, "evfMode") { p.canonSetProp(0xD1B1, 1) }             // EVF mode: nyala
             val r = liveStep(log, "evfOut") { p.canonSetProp(0xD1B0, 2) }      // EVF keluar ke PC
-            liveStep(log, "events1") { p.canonAdded(); 0x2001 }
+            liveStep(log, "events1") { p.pollEvents(); 0x2001 }
             if (r != 0x2001) {
                 p.reset()
                 throw java.io.IOException("Kamera menolak live view. Rincian: " + log.toString().trim() + ". Pastikan kamera menyala, bukan mode video, tanpa menu terbuka.")
@@ -398,7 +398,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             p.readTimeout = if (liveFrames == 0) 9000 else 4000   // frame pertama butuh waktu: cermin kamera naik dulu
             val (code, jpeg) = try {
                 val now = System.currentTimeMillis()
-                if (now - lastEvt > 700) { lastEvt = now; try { p.canonAdded() } catch (_: Exception) { p.reset() } } // kuras event supaya kamera tidak macet
+                if (now - lastEvt > 700) { lastEvt = now; try { p.pollEvents() } catch (_: Exception) { p.reset() } } // kuras event supaya kamera tidak macet
                 p.canonLiveFrame()
             } finally { p.readTimeout = 8000 }
             if (jpeg == null) {
@@ -429,5 +429,72 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     fun liveStop(): String = synchronized(lock) {
         try { liveStopLocked() } catch (_: Exception) {}
         JSONObject().put("ok", true).toString()
+    }
+
+    // ================= Setelan eksposur dan pemicu dari kamera =================
+    private val PROP_KEYS = linkedMapOf("av" to 0xD101, "tv" to 0xD102, "iso" to 0xD103, "wb" to 0xD109, "mode" to 0xD105)
+
+    private fun propsJsonLocked(p: Ptp): String {
+        val o = JSONObject().put("ok", true).put("live", liveOn)
+        val av = JSONObject()
+        for ((k, code) in PROP_KEYS) {
+            p.props[code]?.let { o.put(k, it) }
+            p.avail[code]?.let { arr -> val ja = JSONArray(); arr.forEach { ja.put(it) }; av.put(k, ja) }
+        }
+        return o.put("avail", av).toString()
+    }
+
+    /** Nilai ISO, aperture, shutter, WB sekarang plus pilihan yang diizinkan kamera. */
+    fun props(): String = synchronized(lock) {
+        try {
+            val s = ensureSessLocked()
+            s.ptp.readTimeout = 4000
+            try { s.ptp.pollEvents() } finally { s.ptp.readTimeout = 8000 }
+            propsJsonLocked(s.ptp)
+        } catch (e: Exception) {
+            if (!liveOn) dropSessLocked()
+            err("(setelan kamera) " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    fun setProp(key: String, value: Int): String = synchronized(lock) {
+        try {
+            val code = PROP_KEYS[key] ?: return@synchronized err("Setelan tidak dikenal: $key")
+            val s = ensureSessLocked()
+            val r = s.ptp.canonSetProp(code, value)
+            if (r != 0x2001) return@synchronized err("Kamera menolak mengubah setelan (0x" + r.toString(16) + "). Untuk aperture dan shutter, putar dial kamera ke M.")
+            try { Thread.sleep(120); s.ptp.pollEvents() } catch (_: Exception) {}
+            propsJsonLocked(s.ptp)
+        } catch (e: Exception) {
+            err("(ubah setelan) " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    /** Siapkan pemicu dari tombol kamera: buang objek lama yang belum diambil. */
+    fun shotArm(): String = synchronized(lock) {
+        try {
+            val s = ensureSessLocked()
+            s.ptp.canonAdded()
+            JSONObject().put("ok", true).toString()
+        } catch (e: Exception) { err("(siapkan pemicu) " + (e.message ?: e.javaClass.simpleName)) }
+    }
+
+    /** Cek sekali apakah tamu sudah menekan rana kamera. Bila ada JPEG baru: unduh ke dir/last.jpg, {ok, got:true}. */
+    fun shotPoll(dir: java.io.File): String = synchronized(lock) {
+        try {
+            val s = ensureSessLocked()
+            val p = s.ptp
+            val got = p.canonAdded().firstOrNull { it.format == 0x3801 || it.name.uppercase().endsWith(".JPG") }
+                ?: return@synchronized JSONObject().put("ok", true).put("got", false).toString()
+            val obj = p.command(0x1009, got.oid)
+            if (obj.code != 0x2001 || obj.data.isEmpty()) return@synchronized err("Gagal mengunduh foto dari kamera (0x" + obj.code.toString(16) + ").")
+            try { p.command(0x9117, got.oid) } catch (_: Exception) {}
+            dir.mkdirs()
+            java.io.File(dir, "last.jpg").writeBytes(obj.data)
+            JSONObject().put("ok", true).put("got", true).put("bytes", obj.data.size).toString()
+        } catch (e: Exception) {
+            try { sess?.ptp?.drain() } catch (_: Exception) {}
+            err("(menunggu rana kamera) " + (e.message ?: e.javaClass.simpleName))
+        }
     }
 }
