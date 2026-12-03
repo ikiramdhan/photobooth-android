@@ -25,7 +25,8 @@ class Ptp(
         }
         fun dump(): String = synchronized(ring) { ring.joinToString("\n") }
         /** Ukuran baca per bulkTransfer: 16 KB, batas aman buffer USB Android (sesuai panduan). */
-        val CHUNK = if (android.os.Build.VERSION.SDK_INT >= 28) 262144 else 16384
+        // 16 KB terbukti jalan di HP dan 6D II (tes 15 dtk lolos). 256 KB membuat setiap baca ditolak seketika di HP ini.
+        const val CHUNK = 16384
     }
 
     /** Batas tunggu baca USB (ms). libgphoto2 memakai 20 dtk untuk operasi normal: kamera bisa lambat menjawab (AF, mirror). */
