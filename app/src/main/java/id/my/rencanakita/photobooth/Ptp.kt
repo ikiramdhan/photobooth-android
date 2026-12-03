@@ -15,8 +15,8 @@ class Ptp(
 ) {
     class Reply(val code: Int, val data: ByteArray)
 
-    /** Batas tunggu baca USB (ms). Live view memakai nilai lebih pendek supaya gagalnya cepat dan jelas. */
-    var readTimeout = 8000
+    /** Batas tunggu baca USB (ms). libgphoto2 memakai 20 dtk untuk operasi normal: kamera bisa lambat menjawab (AF, mirror). */
+    var readTimeout = 20000
     private var tid = 0
     private var pending = ByteArray(1 shl 18)
     private var pLen = 0
@@ -36,17 +36,18 @@ class Ptp(
         }
     }
 
-    private fun nextContainer(): Triple<Int, Int, ByteArray> {
+    private class Container(val type: Int, val code: Int, val tid: Int, val payload: ByteArray)
+
+    /** Baca satu container PTP utuh sesuai field panjangnya. Byte berlebih disimpan untuk pembacaan berikutnya. */
+    private fun nextContainer(): Container {
         fill(12)
         val len = u32(pending, 0)
-        if (len < 12) throw IOException("Paket PTP tidak valid")
+        if (len < 12) { pLen = 0; throw IOException("Paket PTP tidak valid") }
         fill(len)
-        val type = u16(pending, 4)
-        val code = u16(pending, 6)
-        val payload = pending.copyOfRange(12, len)
+        val c = Container(u16(pending, 4), u16(pending, 6), u32(pending, 8), pending.copyOfRange(12, len))
         System.arraycopy(pending, len, pending, 0, pLen - len)
         pLen -= len
-        return Triple(type, code, payload)
+        return c
     }
 
     /** Pulihkan kamera yang macet: reset perangkat PTP dan buka blokir endpoint. Aman dipanggil kapan saja. */
@@ -99,15 +100,19 @@ class Ptp(
             db.putShort(code.toShort())
             db.putInt(tid)
             db.put(payload)
-            val dw = conn.bulkTransfer(outEp, db.array(), dl, 3000)
+            val dw = conn.bulkTransfer(outEp, db.array(), dl, 5000)
             if (dw < 0) throw IOException("Gagal mengirim data ke kamera (0x" + code.toString(16) + ")")
+            // Spesifikasi PTP/USB: fase data yang panjangnya kelipatan ukuran paket diakhiri paket kosong (ZLP).
+            if (dl % outEp.maxPacketSize == 0) conn.bulkTransfer(outEp, ByteArray(0), 0, 1000)
         }
         val data = java.io.ByteArrayOutputStream()
+        val myTid = tid
         while (true) {
-            val (type, c, pl) = nextContainer()
-            when (type) {
-                2 -> data.write(pl)
-                3 -> { tid++; return Reply(c, data.toByteArray()) }
+            val c = nextContainer()
+            if (c.tid != myTid) continue   // sisa transaksi lama: buang, jangan dianggap balasan
+            when (c.type) {
+                2 -> data.write(c.payload)
+                3 -> { tid++; return Reply(c.code, data.toByteArray()) }
                 else -> {}
             }
         }
@@ -121,30 +126,26 @@ class Ptp(
         return commandX(0x9110, bb.array()).code
     }
 
-    /** Satu frame live view (JPEG) dari 0x9153. Pasangan (kode balasan, JPEG atau null bila belum siap). */
+    /** Satu frame live view dari 0x9153: rantai blok [u32 panjang termasuk header][u32 tipe][isi]; tipe 1/11 (dan 9 mode movie) = JPEG. */
     fun canonLiveFrame(): Pair<Int, ByteArray?> {
-        val r = command(0x9153, 0x00200000)
+        val r = command(0x9153, 0x00200000, 0, 0)
         if (r.code != 0x2001) return Pair(r.code, null)
         val d = r.data
-        var s = -1
-        for (i in 0 until d.size - 3) {
-            if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD8.toByte() && d[i + 2] == 0xFF.toByte()) { s = i; break }
+        var o = 0
+        while (o + 8 <= d.size) {
+            val len = u32(d, o)
+            val type = u32(d, o + 4)
+            if (len < 8 || o + len > d.size) break
+            if ((type == 1 || type == 11 || type == 9) && len > 8) return Pair(r.code, d.copyOfRange(o + 8, o + len))
+            o += len
         }
-        if (s < 0) return Pair(r.code, null)
-        var e = -1
-        for (i in d.size - 2 downTo s + 2) {
-            if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD9.toByte()) { e = i + 2; break }
-        }
-        if (e < 0) return Pair(r.code, null)
-        return Pair(r.code, d.copyOfRange(s, e))
+        // Cadangan: cari penanda JPEG bila format blok tidak dikenali.
+        var s0 = -1
+        for (i in 0 until d.size - 3) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD8.toByte() && d[i + 2] == 0xFF.toByte()) { s0 = i; break }
+        if (s0 < 0) return Pair(r.code, null)
+        for (i in d.size - 2 downTo s0 + 2) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD9.toByte()) return Pair(r.code, d.copyOfRange(s0, i + 2))
+        return Pair(r.code, null)
     }
-
-    fun openSession(): Int {
-        tid = 0
-        return command(0x1002, 1).code
-    }
-
-    fun closeSession(): Int = command(0x1003).code
 
     // ---- Ekstensi Canon EOS ----
     class Added(val oid: Int, val format: Int, val name: String)
@@ -155,10 +156,11 @@ class Ptp(
     private val addedQueue = ArrayList<Added>()
 
     /** Baca event Canon (0x9116): catat objek baru ke antrean dan perbarui properti. */
-    fun pollEvents() {
+    fun pollEvents(): Int {
         val r = command(0x9116)
         val d = r.data
         var o = 0
+        var cnt = 0
         while (o + 8 <= d.size) {
             val sz = u32(d, o)
             val t = u32(d, o + 4)
@@ -177,8 +179,16 @@ class Ptp(
                     if (n in 0..512 && o + 20 + n * 4 <= o + sz) avail[prop] = IntArray(n) { u32(d, o + 20 + it * 4) }
                 }
             }
+            if (t != 0) cnt++
             o += sz
         }
+        return cnt
+    }
+
+    /** Kuras event sampai kamera tidak punya event lagi (pola libgphoto2 sebelum tiap frame). */
+    fun drainEvents(max: Int = 20) {
+        var i = 0
+        while (i++ < max && pollEvents() > 0) {}
     }
 
     /** Ambil (dan kosongkan) objek baru yang tercatat sejak terakhir dipanggil. */
@@ -197,6 +207,8 @@ class Ptp(
         val operations: List<Int>,
     )
 
+    var lastInfo: DeviceInfo? = null
+
     fun deviceInfo(): DeviceInfo {
         val r = command(0x1001)
         if (r.code != 0x2001) throw IOException("GetDeviceInfo ditolak (kode 0x" + r.code.toString(16) + ")")
@@ -213,7 +225,7 @@ class Ptp(
         val model = readStr(b)
         val ver = readStr(b)
         val ser = readStr(b)
-        return DeviceInfo(man, model, ver, ser, ops)
+        return DeviceInfo(man, model, ver, ser, ops).also { lastInfo = it }
     }
 
     private fun readStr(b: ByteBuffer): String {
