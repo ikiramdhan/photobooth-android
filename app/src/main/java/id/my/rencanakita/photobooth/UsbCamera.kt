@@ -360,7 +360,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         val modeProp = if (p.props.containsKey(0xD1B1)) 0xD1B1 else if (p.props.containsKey(0xD1B3)) 0xD1B3 else 0
         if (modeProp != 0 && p.props[modeProp] != 1) liveStep(log, "mode" + modeProp.toString(16)) { setPropRetry(p, modeProp, 1) }
         val cur = p.props[0xD1B0] ?: 0
-        val r = if (cur and 2 != 0) 0x2001 else liveStep(log, "evfOut") { setPropRetry(p, 0xD1B0, 3) }
+        val r = if (cur and 2 != 0) 0x2001 else liveStep(log, "evfOut") { setPropRetry(p, 0xD1B0, 2) }
         if ((r == 0x2003 || r == 0x2002 || r == -1) && !retried) {
             // Sesi atau stream rusak: buang dan ulangi dari awal sekali.
             dropSessLocked()
@@ -407,7 +407,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             keepAliveLocked(p)
             // Pulihkan sendiri bila kamera mematikan keluaran EVF ke PC.
             val out = p.props[0xD1B0]
-            if (out != null && out and 2 == 0) setPropRetry(p, 0xD1B0, 3)
+            if (out != null && out and 2 == 0) setPropRetry(p, 0xD1B0, 2)
             val t0 = System.currentTimeMillis()
             var tryN = 0
             var code: Int
