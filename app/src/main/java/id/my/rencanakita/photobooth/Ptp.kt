@@ -63,6 +63,18 @@ class Ptp(
     /** Buang sisa data lama di buffer (dipakai setelah error). */
     fun reset() { pLen = 0 }
 
+    /** Setelah timeout di tengah transfer: kuras sisa data yang masih dikirim kamera supaya paket berikutnya tidak salah baca. */
+    fun drain() {
+        pLen = 0
+        val buf = ByteArray(65536)
+        var n = 0
+        while (n < 64) {
+            val r = try { conn.bulkTransfer(inEp, buf, buf.size, 150) } catch (_: Exception) { -1 }
+            if (r <= 0) break
+            n++
+        }
+    }
+
     /** Kirim satu perintah, lalu baca data (kalau ada) sampai balasan akhir. */
     fun command(code: Int, vararg params: Int): Reply = commandX(code, null, *params)
 

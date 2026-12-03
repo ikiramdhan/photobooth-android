@@ -156,6 +156,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private var liveErr = ""
     private var liveFails = 0
     private var liveFrames = 0
+    private var liveWaits = 0
 
     private fun closeSess() = synchronized(lock) { closeSessLocked() }
 
@@ -362,7 +363,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             }
             liveOn = true
             lastEvt = System.currentTimeMillis()
-            liveErr = ""; liveFails = 0; liveFrames = 0
+            liveErr = ""; liveFails = 0; liveFrames = 0; liveWaits = 0
         } finally {
             p.readTimeout = 8000
         }
@@ -403,6 +404,8 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             if (jpeg == null) {
                 liveErr = "kamera belum mengirim gambar (kode 0x" + code.toString(16) + ")"
                 if (code == 0x2001 || code == 0xA102 || code == 0x2019) {
+                    // Terlalu lama tanpa gambar: minta ulang keluaran EVF ke PC (kamera kadang mematikannya sendiri).
+                    if (++liveWaits > 40) { liveWaits = 0; try { p.canonSetProp(0xD1B0, 2) } catch (_: Exception) { p.drain() } }
                     return@synchronized JSONObject().put("ok", true).put("wait", true).put("note", liveErr).toString()
                 }
                 return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")
@@ -411,13 +414,13 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             val tmp = java.io.File(dir, "live.tmp")
             tmp.writeBytes(jpeg)
             tmp.renameTo(java.io.File(dir, "live.jpg"))
-            liveFails = 0; liveFrames++
+            liveFails = 0; liveWaits = 0; liveFrames++
             JSONObject().put("ok", true).put("bytes", jpeg.size).toString()
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
             liveErr = "frame ke-" + (liveFrames + 1) + ": " + msg
             liveFails++
-            try { sess?.ptp?.reset() } catch (_: Exception) {}
+            try { sess?.ptp?.drain() } catch (_: Exception) {}
             if (liveFails >= 3) dropSessLocked()   // baru dibuang setelah gagal 3x berturut-turut
             err("(frame live view) $msg")
         }
