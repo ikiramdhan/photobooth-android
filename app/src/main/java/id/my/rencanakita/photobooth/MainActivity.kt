@@ -109,11 +109,15 @@ class MainActivity : Activity() {
         fun setRemote(on: Boolean) { remoteOn = on }
 
         /** Tes live view untuk Diagnosa: hasil ke window.onPBLive(reqId, json). */
+        /** Log USB terakhir (untuk dikirim saat ada masalah). */
+        @JavascriptInterface
+        fun usbLog(): String = usb.logText()
+
         @JavascriptInterface
         fun liveTest(reqId: String) = liveCall(reqId) { usb.liveTest(java.io.File(cacheDir, "pbcam")) }
 
         @JavascriptInterface
-        fun version(): String = "0.5.5"
+        fun version(): String = "0.6.0"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -225,8 +229,14 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
-        usb.stop()
+        // Ke latar belakang: matikan live view saja; koneksi USB tetap (membuka ulang koneksi sering gagal di perintah pertama).
+        usb.pause()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        usb.stop()
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

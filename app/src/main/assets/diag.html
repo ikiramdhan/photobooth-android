@@ -69,6 +69,8 @@ window.onPBLive = function(id, r){
   if (r.ok) { var im = document.getElementById('shot'); im.src = 'https://photo.rencanakita.my.id/__pbcam/live.jpg?t=' + Date.now(); im.style.display = 'block'; }
 };
 window.addEventListener('pb-usb', render);
+function showLog(){ put('Log USB:\n' + (window.PBCamera && PBCamera.usbLog ? PBCamera.usbLog() : '(tidak ada)')); }
+(function(){ var b = document.createElement('button'); b.textContent = 'Lihat log USB'; b.onclick = showLog; var r = document.getElementById('refresh'); r.parentNode.insertBefore(b, r.nextSibling); })();
 document.getElementById('refresh').onclick = function(){ render(); put('Disegarkan: ' + (window.PBCamera ? PBCamera.list() : 'tanpa aplikasi')); };
 render();
 </script>

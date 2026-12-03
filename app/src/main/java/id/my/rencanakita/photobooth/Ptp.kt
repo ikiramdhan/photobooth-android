@@ -15,11 +15,24 @@ class Ptp(
 ) {
     class Reply(val code: Int, val data: ByteArray)
 
+    companion object {
+        private val ring = java.util.ArrayDeque<String>()
+        private val fmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+        /** Catat satu baris ke log USB (300 baris terakhir), untuk dilihat di Diagnosa. */
+        fun log(s: String) = synchronized(ring) {
+            ring.addLast(fmt.format(java.util.Date()) + " " + s)
+            while (ring.size > 300) ring.removeFirst()
+        }
+        fun dump(): String = synchronized(ring) { ring.joinToString("\n") }
+    }
+
     /** Batas tunggu baca USB (ms). libgphoto2 memakai 20 dtk untuk operasi normal: kamera bisa lambat menjawab (AF, mirror). */
     var readTimeout = 20000
     private var tid = 0
     private var pending = ByteArray(1 shl 18)
     private var pLen = 0
+
+    private fun hex(v: Int) = "0x" + Integer.toHexString(v)
 
     private fun u16(b: ByteArray, o: Int) = (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
     private fun u32(b: ByteArray, o: Int) =
@@ -89,9 +102,16 @@ class Ptp(
         bb.putInt(tid)
         params.forEach { bb.putInt(it) }
         val out = bb.array()
+        val t0 = System.currentTimeMillis()
         var w = conn.bulkTransfer(outEp, out, out.size, 3000)
-        if (w < 0) { recover(true); w = conn.bulkTransfer(outEp, out, out.size, 3000) }
-        if (w < 0) throw IOException("Gagal mengirim perintah ke kamera (0x" + code.toString(16) + "). Matikan lalu nyalakan kamera, colok ulang kabel")
+        var tries = 0
+        while (w < 0 && tries++ < 3) {
+            // Kirim gagal: buka blokir endpoint lalu coba lagi (tanpa Device Reset, yang menutup sesi kamera).
+            log("kirim " + hex(code) + " gagal, coba lagi #" + tries)
+            recover(false)
+            w = conn.bulkTransfer(outEp, out, out.size, 3000)
+        }
+        if (w < 0) { log("kirim " + hex(code) + " GAGAL total"); throw IOException("Gagal mengirim perintah ke kamera (0x" + code.toString(16) + "). Matikan lalu nyalakan kamera, colok ulang kabel") }
         if (payload != null) {
             val dl = 12 + payload.size
             val db = ByteBuffer.allocate(dl).order(ByteOrder.LITTLE_ENDIAN)
@@ -107,14 +127,26 @@ class Ptp(
         }
         val data = java.io.ByteArrayOutputStream()
         val myTid = tid
-        while (true) {
-            val c = nextContainer()
-            if (c.tid != myTid) continue   // sisa transaksi lama: buang, jangan dianggap balasan
-            when (c.type) {
-                2 -> data.write(c.payload)
-                3 -> { tid++; return Reply(c.code, data.toByteArray()) }
-                else -> {}
+        try {
+            while (true) {
+                val c = nextContainer()
+                if (c.tid != myTid) { log("buang paket lama tid=" + c.tid + " (sekarang " + myTid + ")"); continue }
+                when (c.type) {
+                    2 -> data.write(c.payload)
+                    3 -> {
+                        tid++
+                        val ms = System.currentTimeMillis() - t0
+                        // Perintah rutin yang berhasil cepat tidak dicatat agar log tidak penuh.
+                        val quiet = (code == 0x9116 || code == 0x9153) && (c.code == 0x2001 || c.code == 0xA102) && ms < 1000
+                        if (!quiet) log(hex(code) + " -> " + hex(c.code) + " " + data.size() + "B " + ms + "ms")
+                        return Reply(c.code, data.toByteArray())
+                    }
+                    else -> {}
+                }
             }
+        } catch (e: IOException) {
+            log(hex(code) + " ERROR setelah " + (System.currentTimeMillis() - t0) + "ms: " + e.message)
+            throw e
         }
     }
 

@@ -24,7 +24,8 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action == UsbManager.ACTION_USB_DEVICE_DETACHED) { liveOn = false; Thread { closeSess() }.start() }
+            if (i.action == UsbManager.ACTION_USB_DEVICE_DETACHED) { Ptp.log("kabel dicabut"); liveOn = false; Thread { closeSess() }.start() }
+            if (i.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) Ptp.log("kabel dicolok")
             onChange()
         }
     }
@@ -42,6 +43,14 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         }
         registered = true
     }
+
+    /** Aplikasi ke latar belakang: matikan live view (hemat baterai), koneksi USB tetap dipegang. */
+    fun pause() {
+        Thread { synchronized(lock) { try { liveStopLocked() } catch (_: Exception) {} } }.start()
+    }
+
+    /** Log USB terakhir untuk Diagnosa. */
+    fun logText(): String = Ptp.dump()
 
     fun stop() {
         Thread { closeSess() }.start()
@@ -122,7 +131,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 .put("operations", ops)
                 .toString()
         } catch (e: Exception) {
-            dropSessLocked()
+            recoverInPlaceLocked()
             err(e.message ?: e.javaClass.simpleName)
         }
     }
@@ -140,6 +149,8 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private var lastKeep = 0L
     private var liveParam = 0x00200000
     private var lastHeal = 0L
+    @Volatile private var lastFrameAt = 0L
+    private var stopAt = 0L
 
     private fun closeSess() = synchronized(lock) { closeSessLocked() }
 
@@ -186,13 +197,17 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             ptp.drain()
             ptp.recover(false)
             try { ptp.deviceInfo() } catch (_: Exception) { ptp.reset() } // sama seperti Baca info: kamera Canon senang dibangunkan dulu
-            var code = try { ptp.openSession() } catch (_: Exception) { -1 }
-            if (code == -1) {
-                ptp.reset(); Thread.sleep(500)
-                try { ptp.closeSession() } catch (_: Exception) {}
-                ptp.reset()
-                code = ptp.openSession()
+            Ptp.log("buka koneksi USB ke kamera")
+            var code = -1
+            var lastErr: Exception? = null
+            for (attempt in 0 until 4) {
+                code = try { ptp.openSession() } catch (e: Exception) { lastErr = e; -1 }
+                if (code == 0x2001 || code == 0x201E) break
+                // Koneksi baru kadang belum siap menerima perintah pertama: kuras, buka blokir, tunggu, ulangi.
+                Ptp.log("OpenSession percobaan " + (attempt + 1) + " gagal (" + (if (code == -1) lastErr?.message else Integer.toHexString(code)) + ")")
+                ptp.drain(); ptp.recover(false); Thread.sleep(600L * (attempt + 1))
             }
+            if (code == -1) throw lastErr ?: java.io.IOException("Sesi kamera tidak bisa dibuka")
             if (code != 0x2001 && code != 0x201E) throw java.io.IOException("Sesi kamera ditolak (0x" + code.toString(16) + ")")
             // Mode remote Canon: kamera menerima perintah rana dan mengirim event file baru.
             val rm = ptp.command(0x9114, 1)
@@ -213,17 +228,13 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
      * Panggil dari thread latar. Mengembalikan JSON {ok, bytes, name} atau {ok:false, error}.
      */
     fun capture(dir: java.io.File): String = synchronized(lock) {
-        // Live view dimatikan dulu supaya rana normal, lalu dinyalakan lagi setelah foto tiba.
-        val wasLive = liveOn
-        if (wasLive) liveStopLocked()
+        // Seperti libgphoto2: rana ditekan dengan live view tetap menyala (mematikan-menyalakan EVF tiap foto membebani kamera).
+        Ptp.log("jepret (live view " + (if (liveOn) "nyala" else "mati") + ")")
         var r = captureInner(dir)
         if (r.contains("\"ok\":false") && r.contains("timeout")) {
             // Sesi sudah dibuang oleh captureInner; buka ulang dan coba sekali lagi.
             try { Thread.sleep(800) } catch (_: Exception) {}
             r = captureInner(dir)
-        }
-        if (wasLive) {
-            try { liveStartLocked() } catch (_: Exception) {}
         }
         r
     }
@@ -284,13 +295,8 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             java.io.File(dir, "last.jpg").writeBytes(obj.data)
             JSONObject().put("ok", true).put("bytes", obj.data.size).put("name", got.name).put("timing", marks.toString().trim()).toString()
         } catch (e: Exception) {
-            val s0 = sess
-            sess = null
-            if (s0 != null) {
-                try { s0.ptp.recover(false) } catch (_: Exception) {}
-                try { s0.conn.releaseInterface(s0.intf) } catch (_: Exception) {}
-                try { s0.conn.close() } catch (_: Exception) {}
-            }
+            Ptp.log("jepret gagal (" + step + "): " + e.message)
+            recoverInPlaceLocked()
             err("(" + step + ") " + (e.message ?: e.javaClass.simpleName))
         }
     }
@@ -302,6 +308,34 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         var s = sess
         if (s == null || s.id != d.deviceId) { closeSessLocked(); s = openSess(d); sess = s }
         return s
+    }
+
+    /**
+     * Pulihkan kamera tanpa menutup koneksi USB: kuras pipa, buka blokir endpoint, OpenSession lagi (0x201E = masih terbuka),
+     * mode remote dan event. Membuka ulang koneksi justru sering gagal di perintah pertama, jadi itu jalan terakhir.
+     */
+    private fun recoverInPlaceLocked(): Boolean {
+        val s = sess ?: return false
+        val p = s.ptp
+        val wasLive = liveOn
+        Ptp.log("pemulihan di tempat (live " + wasLive + ")")
+        return try {
+            p.drain(); p.recover(false)
+            val code = p.openSession()
+            if (code != 0x2001 && code != 0x201E) throw java.io.IOException("OpenSession " + Integer.toHexString(code))
+            p.command(0x9114, 1)
+            try { p.command(0x9115, 1) } catch (_: Exception) {}
+            p.props.remove(0xD1B0)
+            liveOn = false
+            if (wasLive) liveStartLocked()
+            Ptp.log("pemulihan di tempat berhasil")
+            true
+        } catch (e: Exception) {
+            Ptp.log("pemulihan di tempat gagal: " + e.message + ", koneksi dibuka ulang")
+            dropSessLocked()
+            try { Thread.sleep(800) } catch (_: Exception) {}
+            try { if (wasLive) liveStartLocked() else ensureSessLocked(); true } catch (e2: Exception) { Ptp.log("buka ulang gagal: " + e2.message); false }
+        }
     }
 
     private fun dropSessLocked() {
@@ -363,15 +397,22 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         val cur = p.props[0xD1B0] ?: 0
         val r = if (cur and 2 != 0) 0x2001 else liveStep(log, "evfOut") { setPropRetry(p, 0xD1B0, 2) }
         if ((r == 0x2003 || r == 0x2002 || r == -1) && !retried) {
-            // Sesi atau stream rusak: buang dan ulangi dari awal sekali.
-            dropSessLocked()
+            // Sesi atau stream rusak: pulihkan di tempat lalu ulangi sekali.
+            Ptp.log("live view start gagal (" + log.toString().trim() + "), dipulihkan")
+            liveOn = false
+            val p2 = sess?.ptp
+            if (p2 != null) {
+                try { p2.drain(); p2.recover(false); p2.openSession(); p2.command(0x9114, 1); p2.command(0x9115, 1); p2.props.remove(0xD1B0) } catch (_: Exception) { dropSessLocked() }
+            }
             return liveStartLocked(true)
         }
         if (r != 0x2001) {
             throw java.io.IOException("Kamera menolak live view. Rincian: " + log.toString().trim() + ". Pastikan Wi-Fi kamera Disable, LV func. setting Enable, bukan mode video, tanpa menu terbuka.")
         }
         try { p.drainEvents() } catch (_: Exception) {}
+        Ptp.log("live view nyala: " + log.toString().trim())
         liveOn = true
+        lastFrameAt = System.currentTimeMillis()
         lastEvt = System.currentTimeMillis()
         liveErr = ""; liveFails = 0; liveFrames = 0; liveWaits = 0
     }
@@ -379,6 +420,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private fun liveStopLocked() {
         val s = sess
         if (s != null && liveOn) {
+            Ptp.log("live view dimatikan")
             try { s.ptp.canonSetProp(0xD1B0, 0) } catch (_: Exception) {}
             try { s.ptp.drainEvents() } catch (_: Exception) {}
         }
@@ -387,10 +429,12 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
 
     fun liveStart(): String = synchronized(lock) {
         try {
+            stopAt = 0
             if (!liveOn) liveStartLocked()
+            lastFrameAt = System.currentTimeMillis()
             JSONObject().put("ok", true).toString()
         } catch (e: Exception) {
-            dropSessLocked()
+            Ptp.log("live view gagal: " + e.message)
             err("(live view) " + (e.message ?: e.javaClass.simpleName))
         }
     }
@@ -405,8 +449,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 return@synchronized err("Live view belum aktif" + if (liveErr.isNotEmpty()) ". Penyebab: $liveErr" else "")
             }
             val p = sess!!.ptp
-            keepAliveLocked(p)
-            // Pulihkan sendiri bila kamera mematikan keluaran EVF ke PC.
+            lastFrameAt = System.currentTimeMillis()
             // Pulihkan sendiri hanya bila kamera melaporkan keluaran EVF ke PC mati, paling sering tiap 5 dtk.
             val out = p.props[0xD1B0]
             if (out != null && out and 2 == 0 && System.currentTimeMillis() - lastHeal > 5000) { lastHeal = System.currentTimeMillis(); setPropRetry(p, 0xD1B0, 2) }
@@ -428,8 +471,8 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             if (jpeg == null) {
                 liveErr = "kamera belum mengirim gambar (kode 0x" + code.toString(16) + ")"
                 if (code == 0x2003 || code == 0x2002) {
-                    dropSessLocked()
-                    liveStartLocked()
+                    Ptp.log("frame: sesi tertutup (" + Integer.toHexString(code) + ")")
+                    recoverInPlaceLocked()
                     return@synchronized JSONObject().put("ok", true).put("wait", true).put("note", "sesi dibuka ulang").toString()
                 }
                 if (code == 0x2001 || code == 0xA102 || code == 0x2019) {
@@ -449,16 +492,27 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             val msg = e.message ?: e.javaClass.simpleName
             liveErr = "frame ke-" + (liveFrames + 1) + ": " + msg
             liveFails++
-            // Timeout atau stream bergeser: jangan lanjut di stream kotor. Kuras, lalu buka sesi baru setelah 2x gagal.
+            // Timeout atau stream bergeser: kuras, lalu pulihkan di tempat (tanpa membuka ulang koneksi).
+            Ptp.log("frame gagal: $msg")
             try { sess?.ptp?.drain() } catch (_: Exception) {}
-            if (liveFails >= 2) dropSessLocked()
+            if (liveFails >= 2) { liveFails = 0; recoverInPlaceLocked() }
             err("(frame live view) $msg")
         }
     }
 
-    fun liveStop(): String = synchronized(lock) {
-        try { liveStopLocked() } catch (_: Exception) {}
-        JSONObject().put("ok", true).toString()
+    /**
+     * Halaman berhenti meminta frame. Live view tidak langsung dimatikan (mematikan-menyalakan EVF berulang membebani kamera);
+     * dimatikan otomatis bila 20 dtk tidak ada permintaan frame.
+     */
+    fun liveStop(): String {
+        synchronized(lock) { stopAt = System.currentTimeMillis() }
+        Thread {
+            try { Thread.sleep(20500) } catch (_: Exception) {}
+            synchronized(lock) {
+                if (stopAt != 0L && liveOn && System.currentTimeMillis() - lastFrameAt >= 20000) { try { liveStopLocked() } catch (_: Exception) {} }
+            }
+        }.start()
+        return JSONObject().put("ok", true).toString()
     }
 
     // ================= Setelan eksposur dan pemicu dari kamera =================
@@ -478,11 +532,11 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     fun props(): String = synchronized(lock) {
         try {
             val s = ensureSessLocked()
-            keepAliveLocked(s.ptp)
+            if (!liveOn) keepAliveLocked(s.ptp)
             s.ptp.drainEvents()
             propsJsonLocked(s.ptp)
         } catch (e: Exception) {
-            if (!liveOn) dropSessLocked()
+            if (!liveOn) recoverInPlaceLocked()
             err("(setelan kamera) " + (e.message ?: e.javaClass.simpleName))
         }
     }
@@ -492,7 +546,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             val code = PROP_KEYS[key] ?: return@synchronized err("Setelan tidak dikenal: $key")
             val s = ensureSessLocked()
             var r = s.ptp.canonSetProp(code, value)
-            if (r == 0x2003 || r == 0x2002) { val wasLive = liveOn; dropSessLocked(); val s2 = ensureSessLocked(); r = s2.ptp.canonSetProp(code, value); if (wasLive) try { liveStartLocked() } catch (_: Exception) {} }
+            if (r == 0x2003 || r == 0x2002) { recoverInPlaceLocked(); val s2 = ensureSessLocked(); r = s2.ptp.canonSetProp(code, value) }
             if (r != 0x2001) return@synchronized err("Kamera menolak mengubah setelan (0x" + r.toString(16) + "). Untuk aperture dan shutter, putar dial kamera ke M.")
             val sx = sess ?: s
             try { Thread.sleep(120); sx.ptp.pollEvents() } catch (_: Exception) {}
@@ -594,7 +648,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             out.put("ok", okParam != 0).put("paramDipakai", Integer.toHexString(liveParam))
         } catch (e: Exception) {
             steps.put("gagal: " + (e.message ?: e.javaClass.simpleName))
-            dropSessLocked()
+            recoverInPlaceLocked()
         }
         return@synchronized out.put("langkah", steps).toString()
     }
