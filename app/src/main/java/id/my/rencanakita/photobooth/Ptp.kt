@@ -147,6 +147,13 @@ class Ptp(
         return Pair(r.code, null)
     }
 
+    fun openSession(): Int {
+        tid = 0
+        return command(0x1002, 1).code
+    }
+
+    fun closeSession(): Int = command(0x1003).code
+
     // ---- Ekstensi Canon EOS ----
     class Added(val oid: Int, val format: Int, val name: String)
 
