@@ -657,34 +657,62 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
                 if (okParam != 0) break
             }
-            // Ketahanan + kecepatan: 7,5 dtk per parameter dengan ritme booth, pilih yang fps-nya paling tinggi.
+            // Ukur kecepatan beberapa cara (masing-masing 5 dtk, tanpa jeda antar-frame, GetEvent tiap 3 frame seperti booth).
+            // Hasil hanya dilaporkan; jalur booth tidak diubah oleh tes ini.
             if (okParam != 0) {
-                var best = okParam; var bestFps = -1.0
-                for (param in intArrayOf(0x00200000, 0x00100000)) {
-                    var okN = 0; var waitN = 0; var maxMs = 0L; var failed = false
+                out.put("ukuranLiveViewDiizinkan_D1B0", p.avail[0xD1B0]?.joinToString(",") { Integer.toHexString(it) } ?: "-")
+                val hasil = JSONArray()
+                fun bench(label: String, ms: Long = 5000) {
+                    var okN = 0; var waitN = 0; var maxMs = 0L; var sumWait = 0L; var sumXfer = 0L; var sumBytes = 0L; var dims = ""
+                    var err = ""
                     val tStart = System.currentTimeMillis()
                     var i = 0
-                    while (System.currentTimeMillis() - tStart < 7500) {
+                    while (System.currentTimeMillis() - tStart < ms) {
                         i++
                         val t0 = System.currentTimeMillis()
                         try {
-                            if (i % 15 == 0) p.pollEvents()
-                            val r = p.canonLiveFrameRaw(param)
-                            val ms = System.currentTimeMillis() - t0
-                            if (ms > maxMs) maxMs = ms
-                            if (r.jpeg != null) { okN++; Thread.sleep(25) } else { waitN++; Thread.sleep(40) }
-                            if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("p=" + Integer.toHexString(param) + " kode=" + Integer.toHexString(r.code) + " (berhenti)"); failed = true; break }
-                        } catch (e: Exception) {
-                            steps.put("p=" + Integer.toHexString(param) + " GAGAL: " + e.message + " (frame ok: $okN)"); failed = true; break
-                        }
+                            if (i % 3 == 0) p.pollEvents()
+                            val r = p.canonLiveFrameRaw(okParam, quick = true)
+                            val dt = System.currentTimeMillis() - t0
+                            if (dt > maxMs) maxMs = dt
+                            if (r.buf != null) {
+                                okN++; sumWait += p.lastWaitMs; sumXfer += p.lastXferMs; sumBytes += r.len
+                                if (dims.isEmpty()) dims = jpegDims(r.buf, r.off, r.len)
+                            } else {
+                                waitN++
+                                if (r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { err = "kode " + Integer.toHexString(r.code); break }
+                                Thread.sleep(40)
+                            }
+                        } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName; break }
                     }
                     val dur = System.currentTimeMillis() - tStart
-                    val fps = okN * 1000.0 / maxOf(1L, dur)
-                    steps.put("p=" + Integer.toHexString(param) + ": " + String.format(java.util.Locale.US, "%.1f", fps) + " fps, frame=$okN belum-siap=$waitN maks=${maxMs}ms dalam ${dur}ms")
-                    if (!failed && fps > bestFps) { bestFps = fps; best = param }
+                    val o = JSONObject().put("cara", label)
+                        .put("fps", String.format(java.util.Locale.US, "%.1f", okN * 1000.0 / maxOf(1L, dur)))
+                        .put("frame", okN).put("belumSiap", waitN).put("maksMs", maxMs)
+                    if (okN > 0) o.put("rataTungguKameraMs", sumWait / okN).put("rataTransferMs", sumXfer / okN)
+                        .put("rataUkuranKB", sumBytes / okN / 1024).put("resolusi", dims)
+                    if (err.isNotEmpty()) o.put("error", err)
+                    hasil.put(o)
+                    Ptp.log("tes " + label + ": " + o.toString())
                 }
-                okParam = best
-                out.put("beruntun", "dipilih p=" + Integer.toHexString(best) + " " + String.format(java.util.Locale.US, "%.1f", bestFps) + " fps")
+                // A. Cara baca sekarang (per potongan 16 KB, bergantian).
+                bench("A baca biasa 16KB")
+                // B. Baca antre: 4 permintaan 16 KB dipasang sekaligus.
+                if (p.startAsync(4)) {
+                    try { bench("B baca antre 4x16KB") } finally { p.stopAsync() }
+                    try { p.drainEvents() } catch (_: Exception) {}
+                } else hasil.put(JSONObject().put("cara", "B baca antre").put("error", "tidak bisa dipasang di HP ini"))
+                // C. Ukuran live view lebih kecil (bit D1B0: 2 Large, 4 Medium, 8 Small), lalu kembali ke semula.
+                val orig = p.props[0xD1B0] ?: 2
+                for ((bit, nama) in listOf(4 to "Medium", 8 to "Small")) {
+                    val v = (orig and 0xe.inv()) or bit
+                    val rc = try { p.canonSetProp(0xD1B0, v) } catch (e: Exception) { -1 }
+                    if (rc != 0x2001) { hasil.put(JSONObject().put("cara", "C ukuran $nama").put("error", "ditolak kamera (0x" + Integer.toHexString(rc) + ")")); continue }
+                    Thread.sleep(300)
+                    bench("C ukuran $nama", 4000)
+                }
+                try { p.canonSetProp(0xD1B0, orig); Thread.sleep(300); p.drainEvents() } catch (e: Exception) { steps.put("kembalikan D1B0 gagal: " + e.message) }
+                out.put("hasil", hasil)
             }
             if (okParam != 0) liveParam = okParam
             if (!wasLive) liveStopLocked()
@@ -694,5 +722,24 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             recoverInPlaceLocked()
         }
         return@synchronized out.put("langkah", steps).toString()
+    }
+
+    /** Lebar x tinggi JPEG dari penanda SOF (untuk melihat ketajaman tiap ukuran live view). */
+    private fun jpegDims(b: ByteArray, off: Int, len: Int): String {
+        var i = off + 2
+        val end = off + len
+        while (i + 9 < end) {
+            if (b[i] != 0xFF.toByte()) { i++; continue }
+            val m = b[i + 1].toInt() and 0xFF
+            if (m == 0xD8 || m == 0x01 || m in 0xD0..0xD7) { i += 2; continue }
+            val segLen = ((b[i + 2].toInt() and 0xFF) shl 8) or (b[i + 3].toInt() and 0xFF)
+            if (m in 0xC0..0xC3) {
+                val h = ((b[i + 5].toInt() and 0xFF) shl 8) or (b[i + 6].toInt() and 0xFF)
+                val w = ((b[i + 7].toInt() and 0xFF) shl 8) or (b[i + 8].toInt() and 0xFF)
+                return "${w}x${h}"
+            }
+            i += 2 + segLen
+        }
+        return "?"
     }
 }

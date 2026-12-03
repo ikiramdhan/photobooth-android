@@ -42,8 +42,82 @@ class Ptp(
         (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8) or
             ((b[o + 2].toInt() and 0xFF) shl 16) or ((b[o + 3].toInt() and 0xFF) shl 24)
 
+    // ---- Pengukuran waktu per perintah (untuk tes Diagnosa) ----
+    /** Waktu dari perintah terkirim sampai byte balasan pertama tiba (kamera menyiapkan), dan sisa waktu transfernya. */
+    var lastWaitMs = 0L; private set
+    var lastXferMs = 0L; private set
+    private var firstAt = 0L
+
+    // ---- Mode baca antre (UsbRequest), hanya dipakai tes Diagnosa ----
+    private var reqQ: java.util.ArrayDeque<android.hardware.usb.UsbRequest>? = null
+    private val reqDone = HashSet<android.hardware.usb.UsbRequest>()
+    val asyncOn get() = reqQ != null
+
+    /** Pasang n permintaan baca 16 KB sekaligus di endpoint IN agar kamera bisa mengirim tanpa jeda antar-potongan. */
+    fun startAsync(n: Int = 4): Boolean {
+        if (reqQ != null) return true
+        if (android.os.Build.VERSION.SDK_INT < 26) { log("baca antre butuh Android 8+"); return false }
+        val q = java.util.ArrayDeque<android.hardware.usb.UsbRequest>()
+        for (i in 0 until n) {
+            val r = android.hardware.usb.UsbRequest()
+            if (!r.initialize(conn, inEp)) { r.close(); break }
+            val b = ByteBuffer.allocateDirect(CHUNK)
+            r.clientData = b
+            if (!r.queue(b)) { r.close(); break }
+            q.addLast(r)
+        }
+        if (q.size < n) {
+            log("baca antre gagal dipasang (" + q.size + "/" + n + ")")
+            reqQ = q; stopAsync(); return false
+        }
+        reqQ = q
+        log("baca antre aktif: " + n + " x " + CHUNK + " B")
+        return true
+    }
+
+    /** Lepas semua permintaan antre. Panggil hanya saat kamera tidak sedang mengirim (di antara transaksi). */
+    fun stopAsync() {
+        val q = reqQ ?: return
+        reqQ = null
+        for (r in q) try { r.cancel() } catch (_: Exception) {}
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            var left = q.size - reqDone.size
+            while (left > 0) {
+                val r = try { conn.requestWait(200) } catch (_: Exception) { null } ?: break
+                left--
+            }
+        }
+        for (r in q) try { r.close() } catch (_: Exception) {}
+        reqDone.clear()
+        pLen = 0
+    }
+
+    private fun fillAsync(n: Int, q: java.util.ArrayDeque<android.hardware.usb.UsbRequest>) {
+        while (pLen < n) {
+            val head = q.peekFirst() ?: throw IOException("baca antre kosong")
+            while (!reqDone.contains(head)) {
+                val r = try { conn.requestWait(readTimeout.toLong()) } catch (e: java.util.concurrent.TimeoutException) { null }
+                    ?: throw IOException("USB tidak merespons (timeout antre)")
+                reqDone.add(r)
+            }
+            reqDone.remove(head); q.removeFirst()
+            val b = head.clientData as ByteBuffer
+            val got = b.position()
+            if (got > 0) {
+                if (pending.size - pLen < got) pending = pending.copyOf(maxOf(pending.size * 2, pLen + got))
+                b.flip(); b.get(pending, pLen, got)
+                if (firstAt == 0L) firstAt = System.currentTimeMillis()
+                pLen += got
+            }
+            b.clear()
+            if (!head.queue(b)) throw IOException("baca antre gagal dipasang ulang")
+            q.addLast(head)
+        }
+    }
+
     /** Pastikan minimal n byte sudah ada di buffer. Buffer membesar bertahap, tanpa menyalin ulang tiap paket. */
     private fun fill(n: Int) {
+        reqQ?.let { fillAsync(n, it); return }
         while (pLen < n) {
             if (pending.size - pLen < CHUNK) pending = pending.copyOf(maxOf(pending.size * 2, pLen + CHUNK))
             val t0 = System.currentTimeMillis()
@@ -55,6 +129,7 @@ class Ptp(
                 r = conn.bulkTransfer(inEp, pending, pLen, CHUNK, readTimeout)
             }
             if (r < 0) throw IOException("USB tidak merespons (" + (if (System.currentTimeMillis() - t0 < 300) "ditolak" else "timeout") + ")")
+            if (r > 0 && firstAt == 0L) firstAt = System.currentTimeMillis()
             pLen += r
         }
     }
@@ -75,6 +150,7 @@ class Ptp(
 
     /** Pulihkan kamera yang macet: reset perangkat PTP dan buka blokir endpoint. Aman dipanggil kapan saja. */
     fun recover(full: Boolean = true) {
+        stopAsync()
         pLen = 0
         if (full) try { conn.controlTransfer(0x21, 0x66, 0, intfNum, null, 0, 2000) } catch (_: Exception) {} // Device Reset
         for (ep in arrayOf(inEp, outEp)) {
@@ -99,6 +175,7 @@ class Ptp(
 
     /** Setelah timeout di tengah transfer: kuras sisa data yang masih dikirim kamera supaya paket berikutnya tidak salah baca. */
     fun drain() {
+        stopAsync()
         pLen = 0
         val buf = ByteArray(65536)
         var n = 0
@@ -149,6 +226,8 @@ class Ptp(
         var first: ByteArray? = null
         var data: java.io.ByteArrayOutputStream? = null
         val myTid = tid
+        val tSent = System.currentTimeMillis()
+        firstAt = if (pLen > 0) tSent else 0L
         try {
             while (true) {
                 val c = nextContainer()
@@ -162,7 +241,10 @@ class Ptp(
                     3 -> {
                         tid++
                         val body = first ?: data?.toByteArray() ?: ByteArray(0)
-                        val ms = System.currentTimeMillis() - t0
+                        val tEnd = System.currentTimeMillis()
+                        val ms = tEnd - t0
+                        val fa = if (firstAt == 0L) tEnd else firstAt
+                        lastWaitMs = fa - tSent; lastXferMs = tEnd - fa
                         // Perintah rutin yang berhasil cepat tidak dicatat agar log tidak penuh.
                         val quiet = (code == 0x9116 || code == 0x9153) && (c.code == 0x2001 || c.code == 0xA102) && ms < 1000
                         if (!quiet) log(hex(code) + " -> " + hex(c.code) + " " + body.size + "B " + ms + "ms")
