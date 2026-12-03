@@ -148,7 +148,7 @@ class MainActivity : Activity() {
         fun liveSeq(): Int = usb.liveSeq
 
         @JavascriptInterface
-        fun version(): String = "0.8.2"
+        fun version(): String = "0.8.3"
     }
 
     @SuppressLint("SetJavaScriptEnabled")

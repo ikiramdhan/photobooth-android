@@ -325,6 +325,10 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             mark("unduh")
             try { ptp.command(0x9117, got.oid) } catch (_: Exception) {}
             mark("hapus")
+            // Setelah jepret kamera mengirim beberapa event susulan (cermin, sisa jepretan, keluaran EVF): kuras sampai kosong,
+            // lalu pastikan keluaran EVF ke PC masih menyala agar live view langsung lanjut.
+            try { ptp.drainEvents() } catch (_: Exception) {}
+            if (liveOn) { val o = ptp.props[0xD1B0]; if (o != null && o and 2 == 0) try { setPropRetry(ptp, 0xD1B0, 2) } catch (_: Exception) {} }
             dir.mkdirs()
             java.io.File(dir, "last.jpg").writeBytes(obj.data)
             JSONObject().put("ok", true).put("bytes", obj.data.size).put("name", got.name).put("timing", marks.toString().trim()).toString()
