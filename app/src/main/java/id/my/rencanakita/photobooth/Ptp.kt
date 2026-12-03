@@ -202,9 +202,11 @@ class Ptp(
     }
 
     /** Kuras event sampai kamera tidak punya event lagi (pola libgphoto2 sebelum tiap frame). */
-    fun drainEvents(max: Int = 20) {
+    fun drainEvents(max: Int = 20): Int {
         var i = 0
-        while (i++ < max && pollEvents() > 0) {}
+        var total = 0
+        while (i++ < max) { val n = pollEvents(); total += n; if (n == 0) break }
+        return total
     }
 
     /** Ambil (dan kosongkan) objek baru yang tercatat sejak terakhir dipanggil. */

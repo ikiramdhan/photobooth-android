@@ -551,13 +551,10 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 for (i in 0 until 10) {
                     val t0 = System.currentTimeMillis()
                     val line = try {
-                        p.drainEvents()
+                        val ev = p.drainEvents()
                         val r = p.canonLiveFrameRaw(param)
-                        if (r.jpeg != null) {
-                            dir.mkdirs(); java.io.File(dir, "live.jpg").writeBytes(r.jpeg)
-                            okParam = param
-                        }
-                        "p=" + Integer.toHexString(param) + " #" + i + " kode=" + Integer.toHexString(r.code) + " " + r.desc + (if (r.jpeg != null) " JPEG " + r.jpeg.size + "B" else "")
+                        if (r.jpeg != null) { dir.mkdirs(); java.io.File(dir, "live.jpg").writeBytes(r.jpeg); okParam = param }
+                        "p=" + Integer.toHexString(param) + " #" + i + " ev=" + ev + " kode=" + Integer.toHexString(r.code) + " " + r.desc + (if (r.jpeg != null) " JPEG " + r.jpeg.size + "B" else "")
                     } catch (e: Exception) {
                         p.drain()
                         "p=" + Integer.toHexString(param) + " #" + i + " error: " + e.message
@@ -567,6 +564,28 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                     Thread.sleep(300)
                 }
                 if (okParam != 0) break
+            }
+            // Ketahanan: ambil frame beruntun sampai 60, catat di mana kamera berhenti menjawab.
+            if (okParam != 0) {
+                var okN = 0; var waitN = 0; var evTotal = 0; var maxMs = 0L
+                val tStart = System.currentTimeMillis()
+                for (i in 1..60) {
+                    val t0 = System.currentTimeMillis()
+                    try {
+                        evTotal += p.drainEvents()
+                        val r = p.canonLiveFrameRaw(okParam)
+                        val ms = System.currentTimeMillis() - t0
+                        if (ms > maxMs) maxMs = ms
+                        if (r.jpeg != null) okN++ else waitN++
+                        if (r.jpeg == null && r.code != 0xA102 && r.code != 0x2019 && r.code != 0x2001) { steps.put("beruntun #$i kode=" + Integer.toHexString(r.code) + " (berhenti)"); break }
+                        if (i % 10 == 0) steps.put("beruntun #$i: frame=$okN belum-siap=$waitN event=$evTotal maks=${maxMs}ms")
+                    } catch (e: Exception) {
+                        steps.put("beruntun #$i GAGAL setelah ${System.currentTimeMillis() - t0}ms: " + e.message + " (frame ok sebelumnya: $okN)")
+                        p.drain()
+                        break
+                    }
+                }
+                out.put("beruntun", "frame=$okN belum-siap=$waitN event=$evTotal dalam ${System.currentTimeMillis() - tStart}ms")
             }
             if (okParam != 0) liveParam = okParam
             if (!wasLive) liveStopLocked()

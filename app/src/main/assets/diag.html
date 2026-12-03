@@ -51,7 +51,7 @@ function render(){
       b3.onclick = function(){ put('Menjepret... (tunggu beberapa detik)'); window.__t0 = Date.now(); PBCamera.capture('diag'); };
       c.appendChild(b3);
       var b4 = document.createElement('button'); b4.textContent = 'Tes live view';
-      b4.onclick = function(){ put('Tes live view... (bisa sampai 20 detik)'); PBCamera.liveTest('lt'); };
+      b4.onclick = function(){ put('Tes live view... (bisa sampai 1 menit, jangan tutup halaman)'); PBCamera.liveTest('lt'); };
       c.appendChild(b4);
     }
     list.appendChild(c);
@@ -64,6 +64,7 @@ window.onPBCapture = function(id, r){
 };
 window.onPBInfo = function(id, r){ put(JSON.stringify(r, null, 1)); };
 window.onPBLive = function(id, r){
+  if (id !== 'lt') return;   // abaikan jawaban sisa dari halaman booth
   put('Hasil tes live view:\n' + JSON.stringify(r, null, 1));
   if (r.ok) { var im = document.getElementById('shot'); im.src = 'https://photo.rencanakita.my.id/__pbcam/live.jpg?t=' + Date.now(); im.style.display = 'block'; }
 };
