@@ -50,6 +50,9 @@ function render(){
       var b3 = document.createElement('button'); b3.textContent = 'Tes jepret';
       b3.onclick = function(){ put('Menjepret... (tunggu beberapa detik)'); window.__t0 = Date.now(); PBCamera.capture('diag'); };
       c.appendChild(b3);
+      var b4 = document.createElement('button'); b4.textContent = 'Tes live view';
+      b4.onclick = function(){ put('Tes live view... (bisa sampai 20 detik)'); PBCamera.liveTest('lt'); };
+      c.appendChild(b4);
     }
     list.appendChild(c);
   });
@@ -60,6 +63,10 @@ window.onPBCapture = function(id, r){
   if (r.ok) { var im = document.getElementById('shot'); im.src = 'https://photo.rencanakita.my.id/__pbcam/last.jpg?t=' + Date.now(); im.style.display = 'block'; }
 };
 window.onPBInfo = function(id, r){ put(JSON.stringify(r, null, 1)); };
+window.onPBLive = function(id, r){
+  put('Hasil tes live view:\n' + JSON.stringify(r, null, 1));
+  if (r.ok) { var im = document.getElementById('shot'); im.src = 'https://photo.rencanakita.my.id/__pbcam/live.jpg?t=' + Date.now(); im.style.display = 'block'; }
+};
 window.addEventListener('pb-usb', render);
 document.getElementById('refresh').onclick = function(){ render(); put('Disegarkan: ' + (window.PBCamera ? PBCamera.list() : 'tanpa aplikasi')); };
 render();

@@ -126,26 +126,35 @@ class Ptp(
         return commandX(0x9110, bb.array()).code
     }
 
+    /** Hasil mentah satu permintaan 0x9153: kode balasan, JPEG (atau null), dan ringkasan blok untuk diagnosa. */
+    class LiveRaw(val code: Int, val jpeg: ByteArray?, val desc: String)
+
     /** Satu frame live view dari 0x9153: rantai blok [u32 panjang termasuk header][u32 tipe][isi]; tipe 1/11 (dan 9 mode movie) = JPEG. */
-    fun canonLiveFrame(): Pair<Int, ByteArray?> {
-        val r = command(0x9153, 0x00200000, 0, 0)
-        if (r.code != 0x2001) return Pair(r.code, null)
+    fun canonLiveFrameRaw(param: Int = 0x00200000): LiveRaw {
+        val r = command(0x9153, param, 0, 0)
         val d = r.data
+        val sb = StringBuilder("size=").append(d.size).append(" blok=")
+        if (r.code != 0x2001) return LiveRaw(r.code, null, sb.toString())
         var o = 0
+        var found: ByteArray? = null
         while (o + 8 <= d.size) {
             val len = u32(d, o)
             val type = u32(d, o + 4)
-            if (len < 8 || o + len > d.size) break
-            if ((type == 1 || type == 11 || type == 9) && len > 8) return Pair(r.code, d.copyOfRange(o + 8, o + len))
+            if (len < 8 || o + len > d.size) { sb.append("[rusak@").append(o).append(']'); break }
+            sb.append(type.toString(16)).append(':').append(len).append(' ')
+            if (found == null && (type == 1 || type == 11 || type == 9) && len > 8) found = d.copyOfRange(o + 8, o + len)
             o += len
         }
-        // Cadangan: cari penanda JPEG bila format blok tidak dikenali.
-        var s0 = -1
-        for (i in 0 until d.size - 3) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD8.toByte() && d[i + 2] == 0xFF.toByte()) { s0 = i; break }
-        if (s0 < 0) return Pair(r.code, null)
-        for (i in d.size - 2 downTo s0 + 2) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD9.toByte()) return Pair(r.code, d.copyOfRange(s0, i + 2))
-        return Pair(r.code, null)
+        if (found == null) {
+            // Cadangan: cari penanda JPEG bila format blok tidak dikenali.
+            var s0 = -1
+            for (i in 0 until d.size - 3) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD8.toByte() && d[i + 2] == 0xFF.toByte()) { s0 = i; break }
+            if (s0 >= 0) for (i in d.size - 2 downTo s0 + 2) if (d[i] == 0xFF.toByte() && d[i + 1] == 0xD9.toByte()) { found = d.copyOfRange(s0, i + 2); sb.append(" (jpeg@").append(s0).append(')'); break }
+        }
+        return LiveRaw(r.code, found, sb.toString().trim())
     }
+
+    fun canonLiveFrame(param: Int = 0x00200000): Pair<Int, ByteArray?> = canonLiveFrameRaw(param).let { Pair(it.code, it.jpeg) }
 
     fun openSession(): Int {
         tid = 0

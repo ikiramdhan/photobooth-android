@@ -108,8 +108,12 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setRemote(on: Boolean) { remoteOn = on }
 
+        /** Tes live view untuk Diagnosa: hasil ke window.onPBLive(reqId, json). */
         @JavascriptInterface
-        fun version(): String = "0.5.1"
+        fun liveTest(reqId: String) = liveCall(reqId) { usb.liveTest(java.io.File(cacheDir, "pbcam")) }
+
+        @JavascriptInterface
+        fun version(): String = "0.5.2"
     }
 
     @SuppressLint("SetJavaScriptEnabled")

@@ -138,6 +138,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private var liveFrames = 0
     private var liveWaits = 0
     private var lastKeep = 0L
+    private var liveParam = 0x00200000
 
     private fun closeSess() = synchronized(lock) { closeSessLocked() }
 
@@ -413,7 +414,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             var jpeg: ByteArray?
             while (true) {
                 p.drainEvents()
-                val fr = p.canonLiveFrame()
+                val fr = p.canonLiveFrame(liveParam)
                 code = fr.first; jpeg = fr.second
                 if (jpeg != null) break
                 if (code == 0x2003 || code == 0x2002) break
@@ -525,5 +526,55 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             try { sess?.ptp?.drain() } catch (_: Exception) {}
             err("(menunggu rana kamera) " + (e.message ?: e.javaClass.simpleName))
         }
+    }
+
+    // ================= Tes live view (Diagnosa) =================
+    /** Nyalakan live view, coba 0x9153 dengan dua parameter, catat tiap jawaban kamera. Parameter yang berhasil dipakai seterusnya. */
+    fun liveTest(dir: java.io.File): String = synchronized(lock) {
+        val steps = JSONArray()
+        val out = JSONObject().put("ok", false)
+        try {
+            val s = ensureSessLocked()
+            val p = s.ptp
+            val di = p.lastInfo
+            out.put("model", di?.model ?: "-").put("op9151", di?.operations?.contains(0x9151)).put("op9153", di?.operations?.contains(0x9153))
+            try { p.drainEvents() } catch (_: Exception) {}
+            fun hx(k: Int) = p.props[k]?.let { Integer.toHexString(it) } ?: "-"
+            out.put("sebelum", "D1B0=${hx(0xD1B0)} D1B1=${hx(0xD1B1)} D1B3=${hx(0xD1B3)} D11C=${hx(0xD11C)} mode=${hx(0xD105)}")
+            val wasLive = liveOn
+            if (!liveOn) {
+                try { liveStartLocked(); steps.put("liveStart: ok") } catch (e: Exception) { steps.put("liveStart: " + e.message) }
+            }
+            out.put("sesudahStart", "D1B0=${hx(0xD1B0)} D1B1=${hx(0xD1B1)} D1B3=${hx(0xD1B3)}")
+            var okParam = 0
+            for (param in intArrayOf(0x00200000, 0x00100000)) {
+                for (i in 0 until 10) {
+                    val t0 = System.currentTimeMillis()
+                    val line = try {
+                        p.drainEvents()
+                        val r = p.canonLiveFrameRaw(param)
+                        if (r.jpeg != null) {
+                            dir.mkdirs(); java.io.File(dir, "live.jpg").writeBytes(r.jpeg)
+                            okParam = param
+                        }
+                        "p=" + Integer.toHexString(param) + " #" + i + " kode=" + Integer.toHexString(r.code) + " " + r.desc + (if (r.jpeg != null) " JPEG " + r.jpeg.size + "B" else "")
+                    } catch (e: Exception) {
+                        p.drain()
+                        "p=" + Integer.toHexString(param) + " #" + i + " error: " + e.message
+                    }
+                    steps.put(line + " (" + (System.currentTimeMillis() - t0) + "ms)")
+                    if (okParam != 0) break
+                    Thread.sleep(300)
+                }
+                if (okParam != 0) break
+            }
+            if (okParam != 0) liveParam = okParam
+            if (!wasLive) liveStopLocked()
+            out.put("ok", okParam != 0).put("paramDipakai", Integer.toHexString(liveParam))
+        } catch (e: Exception) {
+            steps.put("gagal: " + (e.message ?: e.javaClass.simpleName))
+            dropSessLocked()
+        }
+        return@synchronized out.put("langkah", steps).toString()
     }
 }
