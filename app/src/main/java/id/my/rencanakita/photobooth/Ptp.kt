@@ -123,7 +123,11 @@ class Ptp(
     fun canonSetProp(prop: Int, value: Int): Int {
         val bb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
         bb.putInt(12); bb.putInt(prop); bb.putInt(value)
-        return commandX(0x9110, bb.array()).code
+        val c = commandX(0x9110, bb.array()).code
+        // Catat nilai baru sendiri: kamera (mis. 6D II) tidak selalu mengirim event perubahan, dan tanpa ini
+        // aplikasi mengira properti belum berubah lalu mengirim ulang terus (pola yang membuat kamera macet).
+        if (c == 0x2001) props[prop] = value
+        return c
     }
 
     /** Hasil mentah satu permintaan 0x9153: kode balasan, JPEG (atau null), dan ringkasan blok untuk diagnosa. */

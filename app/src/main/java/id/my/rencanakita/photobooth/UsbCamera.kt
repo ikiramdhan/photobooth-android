@@ -139,6 +139,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private var liveWaits = 0
     private var lastKeep = 0L
     private var liveParam = 0x00200000
+    private var lastHeal = 0L
 
     private fun closeSess() = synchronized(lock) { closeSessLocked() }
 
@@ -406,8 +407,9 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             val p = sess!!.ptp
             keepAliveLocked(p)
             // Pulihkan sendiri bila kamera mematikan keluaran EVF ke PC.
+            // Pulihkan sendiri hanya bila kamera melaporkan keluaran EVF ke PC mati, paling sering tiap 5 dtk.
             val out = p.props[0xD1B0]
-            if (out != null && out and 2 == 0) setPropRetry(p, 0xD1B0, 2)
+            if (out != null && out and 2 == 0 && System.currentTimeMillis() - lastHeal > 5000) { lastHeal = System.currentTimeMillis(); setPropRetry(p, 0xD1B0, 2) }
             val t0 = System.currentTimeMillis()
             var tryN = 0
             var code: Int
