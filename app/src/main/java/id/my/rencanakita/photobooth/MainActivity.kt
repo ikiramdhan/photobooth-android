@@ -109,7 +109,7 @@ class MainActivity : Activity() {
         fun setRemote(on: Boolean) { remoteOn = on }
 
         @JavascriptInterface
-        fun version(): String = "0.5.0"
+        fun version(): String = "0.5.1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")

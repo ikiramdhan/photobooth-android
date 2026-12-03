@@ -24,7 +24,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action == UsbManager.ACTION_USB_DEVICE_DETACHED) Thread { closeSess() }.start()
+            if (i.action == UsbManager.ACTION_USB_DEVICE_DETACHED) { liveOn = false; Thread { closeSess() }.start() }
             onChange()
         }
     }
@@ -131,7 +131,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
     private val lock = Any()
     private class Sess(val id: Int, val conn: android.hardware.usb.UsbDeviceConnection, val intf: android.hardware.usb.UsbInterface, val ptp: Ptp)
     private var sess: Sess? = null
-    private var liveOn = false
+    @Volatile private var liveOn = false
     private var lastEvt = 0L
     private var liveErr = ""
     private var liveFails = 0
@@ -356,10 +356,10 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         while (!p.props.containsKey(0xD1B0) && waitN < 10) { Thread.sleep(50); try { p.drainEvents() } catch (_: Exception) { p.drain() }; waitN++ }
         log.append("D1B0=").append(p.props[0xD1B0]?.toString(16) ?: "-").append(' ')
         // Properti mode EVF: libgphoto2 memakai 0xD1B1; beberapa aplikasi Android memakai 0xD1B3. Pakai yang dilaporkan kamera.
-        val modeProp = if (p.props.containsKey(0xD1B1) || !p.props.containsKey(0xD1B3)) 0xD1B1 else 0xD1B3
-        if (p.props[modeProp] != 1) liveStep(log, "mode" + modeProp.toString(16)) { setPropRetry(p, modeProp, 1) }
+        val modeProp = if (p.props.containsKey(0xD1B1)) 0xD1B1 else if (p.props.containsKey(0xD1B3)) 0xD1B3 else 0
+        if (modeProp != 0 && p.props[modeProp] != 1) liveStep(log, "mode" + modeProp.toString(16)) { setPropRetry(p, modeProp, 1) }
         val cur = p.props[0xD1B0] ?: 0
-        val r = if (cur and 2 != 0) 0x2001 else liveStep(log, "evfOut") { setPropRetry(p, 0xD1B0, 2) }
+        val r = if (cur and 2 != 0) 0x2001 else liveStep(log, "evfOut") { setPropRetry(p, 0xD1B0, 3) }
         if ((r == 0x2003 || r == 0x2002 || r == -1) && !retried) {
             // Sesi atau stream rusak: buang dan ulangi dari awal sekali.
             dropSessLocked()
@@ -406,7 +406,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             keepAliveLocked(p)
             // Pulihkan sendiri bila kamera mematikan keluaran EVF ke PC.
             val out = p.props[0xD1B0]
-            if (out != null && out and 2 == 0) setPropRetry(p, 0xD1B0, 2)
+            if (out != null && out and 2 == 0) setPropRetry(p, 0xD1B0, 3)
             val t0 = System.currentTimeMillis()
             var tryN = 0
             var code: Int
@@ -431,10 +431,7 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
                 }
                 if (code == 0x2001 || code == 0xA102 || code == 0x2019) {
                     // 3 dtk tanpa gambar (mis. kamera menampilkan review foto): alihkan keluaran EVF ke layar kamera lalu ke PC lagi.
-                    if (++liveWaits >= 2) {
-                        liveWaits = 0
-                        try { setPropRetry(p, 0xD1B0, 1); Thread.sleep(150); p.drainEvents(); setPropRetry(p, 0xD1B0, 2) } catch (_: Exception) { p.drain() }
-                    }
+                    liveWaits++
                     return@synchronized JSONObject().put("ok", true).put("wait", true).put("note", liveErr).toString()
                 }
                 return@synchronized err("Live view ditolak (0x" + code.toString(16) + ")")
