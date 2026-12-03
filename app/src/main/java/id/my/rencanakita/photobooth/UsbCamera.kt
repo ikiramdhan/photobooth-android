@@ -232,7 +232,12 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         // Live view dimatikan dulu supaya rana normal, lalu dinyalakan lagi setelah foto tiba.
         val wasLive = liveOn
         if (wasLive) liveStopLocked()
-        val r = captureInner(dir)
+        var r = captureInner(dir)
+        if (r.contains("\"ok\":false") && r.contains("timeout")) {
+            // Sesi sudah dibuang oleh captureInner; buka ulang dan coba sekali lagi.
+            try { Thread.sleep(800) } catch (_: Exception) {}
+            r = captureInner(dir)
+        }
         if (wasLive) {
             try { liveStartLocked() } catch (_: Exception) {}
         }
@@ -254,13 +259,18 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             step = "membaca event"
             try { ptp.canonAdded() } catch (_: Exception) {} // buang event lama
             step = "menekan rana"
-            var r = ptp.command(0x9128, 3, 0)
-            if (r.code != 0x2001) {
-                try { ptp.command(0x9129, 3) } catch (_: Exception) {}
-                Thread.sleep(500)
+            // Canon baru menjawab setelah autofokus selesai; di ruangan gelap AF bisa lama, jadi batas tunggunya panjang.
+            ptp.readTimeout = 20000
+            var r: Ptp.Reply
+            try {
                 r = ptp.command(0x9128, 3, 0)
-            }
-            try { ptp.command(0x9129, 3) } catch (_: Exception) {}
+                if (r.code != 0x2001) {
+                    try { ptp.command(0x9129, 3) } catch (_: Exception) {}
+                    Thread.sleep(500)
+                    r = ptp.command(0x9128, 3, 0)
+                }
+                try { ptp.command(0x9129, 3) } catch (_: Exception) {}
+            } finally { ptp.readTimeout = 8000 }
             mark("rana")
             if (r.code != 0x2001) return@synchronized err("Kamera tidak bisa menjepret (kode 0x" + r.code.toString(16) + "). Fokus gagal atau kamera sibuk.")
             step = "menunggu foto"

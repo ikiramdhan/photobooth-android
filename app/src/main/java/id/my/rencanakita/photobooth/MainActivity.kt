@@ -90,7 +90,7 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun version(): String = "0.3.2"
+        fun version(): String = "0.3.3"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
