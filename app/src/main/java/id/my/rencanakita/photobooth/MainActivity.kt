@@ -31,6 +31,7 @@ class MainActivity : Activity() {
     private lateinit var usb: UsbCamera
     private lateinit var liveView: android.view.TextureView
     private lateinit var nativeLive: NativeLive
+    private val printer by lazy { Printer(this) }
     private var resumeNative = false
     @Volatile private var remoteOn = false
 
@@ -147,8 +148,53 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun liveSeq(): Int = usb.liveSeq
 
+        // ------------------------------------------------ printer (WiFi IPP / dialog Android)
+
+        /** Cari printer di WiFi: hasil ke window.onPBPrint(reqId, json). */
         @JavascriptInterface
-        fun version(): String = "0.8.8"
+        fun printerFind(reqId: String) = printCall(reqId) { printer.discover() }
+
+        /** Status printer (nama, siap/tidak, tinta, jenis kertas). addr: ipp://… atau alamat IP. */
+        @JavascriptInterface
+        fun printerStatus(reqId: String, addr: String) = printCall(reqId) { printer.status(addr) }
+
+        /** Cetak gambar JPEG (data URL / base64) langsung ke printer. opt: {copies, mediaType, quality, borderless, source}. */
+        @JavascriptInterface
+        fun printerPrint(reqId: String, uri: String, image: String, opt: String) = printCall(reqId) {
+            val bytes = decodeImage(image)
+            if (bytes == null) org.json.JSONObject().put("ok", false).put("error", "Gambar cetak kosong").toString()
+            else printer.print(uri, bytes, try { org.json.JSONObject(opt) } catch (_: Exception) { org.json.JSONObject() })
+        }
+
+        /** Cadangan: buka dialog cetak Android (Mopria / Epson Print Enabler). */
+        @JavascriptInterface
+        fun printerDialog(image: String, copies: Int) {
+            val bytes = decodeImage(image) ?: return
+            runOnUiThread { try { printer.printDialog(this@MainActivity, bytes, copies) } catch (_: Exception) {} }
+        }
+
+        /** Semua perangkat USB beserta antarmukanya (Diagnosa printer USB). */
+        @JavascriptInterface
+        fun usbDevices(): String = usb.allDevicesJson()
+
+        private fun decodeImage(s: String): ByteArray? = try {
+            android.util.Base64.decode(s.substringAfter("base64,", s), android.util.Base64.DEFAULT).takeIf { it.isNotEmpty() }
+        } catch (_: Exception) { null }
+
+        private fun printCall(reqId: String, work: () -> String) {
+            Thread {
+                val json = try { work() } catch (e: Exception) { org.json.JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName).toString() }
+                runOnUiThread {
+                    web.evaluateJavascript(
+                        "window.onPBPrint && window.onPBPrint(" + org.json.JSONObject.quote(reqId) + "," + json + ")",
+                        null,
+                    )
+                }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun version(): String = "0.9.0"
     }
 
     @SuppressLint("SetJavaScriptEnabled")

@@ -69,7 +69,14 @@ window.onPBLive = function(id, r){
   if (r.ok) { var im = document.getElementById('shot'); im.src = 'https://photo.rencanakita.my.id/__pbcam/live.jpg?t=' + Date.now(); im.style.display = 'block'; }
 };
 window.addEventListener('pb-usb', render);
+function showUsbAll(){
+  if (!window.PBCamera || !PBCamera.usbDevices) { put('Fitur ini butuh aplikasi versi 0.9.0'); return; }
+  var d = JSON.parse(PBCamera.usbDevices());
+  var lines = d.map(function(x){ return x.name + ' (' + x.vid + ':' + x.pid + ')' + (x.printer ? ' | PRINTER, cetak lewat USB tanpa driver (IPP-over-USB): ' + (x.ippUsb ? 'DIDUKUNG' : 'tidak') : '') + '\n  antarmuka: ' + x.interfaces.map(function(f){ return f.cls + '/' + f.sub + '/' + f.proto; }).join(', '); });
+  put('Semua perangkat USB (' + d.length + '):\n' + (lines.join('\n') || '(kosong)'));
+}
 function showLog(){ put('Log USB:\n' + (window.PBCamera && PBCamera.usbLog ? PBCamera.usbLog() : '(tidak ada)')); }
+(function(){ var u = document.createElement('button'); u.textContent = 'Cek printer USB'; u.className = 'g'; u.onclick = showUsbAll; var r0 = document.getElementById('refresh'); r0.parentNode.insertBefore(u, r0.nextSibling); })();
 (function(){ var b = document.createElement('button'); b.textContent = 'Lihat log USB'; b.onclick = showLog; var r = document.getElementById('refresh'); r.parentNode.insertBefore(b, r.nextSibling); })();
 document.getElementById('refresh').onclick = function(){ render(); put('Disegarkan: ' + (window.PBCamera ? PBCamera.list() : 'tanpa aplikasi')); };
 render();

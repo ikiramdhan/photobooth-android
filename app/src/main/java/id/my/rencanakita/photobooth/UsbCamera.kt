@@ -93,6 +93,30 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
         return arr.toString()
     }
 
+    /** Semua perangkat USB beserta antarmukanya (untuk Diagnosa: cek printer USB dan dukungan IPP-over-USB). Hanya membaca daftar, tanpa membuka koneksi. */
+    fun allDevicesJson(): String {
+        val arr = JSONArray()
+        mgr.deviceList.values.forEach { d ->
+            val ifs = JSONArray()
+            for (i in 0 until d.interfaceCount) {
+                val f = d.getInterface(i)
+                ifs.put(JSONObject().put("cls", f.interfaceClass).put("sub", f.interfaceSubclass).put("proto", f.interfaceProtocol))
+            }
+            val printer = (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_PRINTER }
+            val ippUsb = (0 until d.interfaceCount).any { val f = d.getInterface(it); f.interfaceClass == UsbConstants.USB_CLASS_PRINTER && f.interfaceSubclass == 1 && f.interfaceProtocol == 4 }
+            arr.put(
+                JSONObject()
+                    .put("name", nameOf(d))
+                    .put("vid", String.format("%04x", d.vendorId))
+                    .put("pid", String.format("%04x", d.productId))
+                    .put("printer", printer)
+                    .put("ippUsb", ippUsb)
+                    .put("interfaces", ifs),
+            )
+        }
+        return arr.toString()
+    }
+
     fun requestPermission(id: Int) {
         val d = find(id) ?: return
         val intent = Intent(ACTION_PERMISSION).setPackage(ctx.packageName)
