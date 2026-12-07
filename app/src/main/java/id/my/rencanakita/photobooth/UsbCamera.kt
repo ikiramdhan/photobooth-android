@@ -262,6 +262,25 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
      * Jepret dengan kamera Canon, tunggu file JPEG baru, unduh, dan simpan ke dir/last.jpg.
      * Panggil dari thread latar. Mengembalikan JSON {ok, bytes, name} atau {ok:false, error}.
      */
+    /**
+     * Autofokus duluan saat hitung mundur, supaya saat jepret fokus sudah siap dan rana tidak telat.
+     * Perintah DoAf 0x9154, sama dengan "autofocusdrive" di libgphoto2. Hanya saat live view nyala.
+     * Kalau gagal tidak apa-apa: jepret tetap menekan setengah (AF) seperti biasa.
+     */
+    fun preFocus(): String = synchronized(lock) {
+        val s = sess
+        if (s == null || !liveOn) return@synchronized err("live view mati")
+        try {
+            val t = System.currentTimeMillis()
+            val r = s.ptp.command(0x9154)
+            Ptp.log("fokus duluan: 0x" + Integer.toHexString(r.code) + " (" + (System.currentTimeMillis() - t) + " ms)")
+            JSONObject().put("ok", r.code == 0x2001).put("code", r.code).toString()
+        } catch (e: Exception) {
+            Ptp.log("fokus duluan gagal: " + e.message)
+            err(e.message ?: "gagal")
+        }
+    }
+
     fun capture(dir: java.io.File): String = synchronized(lock) {
         // Seperti libgphoto2: rana ditekan dengan live view tetap menyala (mematikan-menyalakan EVF tiap foto membebani kamera).
         Ptp.log("jepret (live view " + (if (liveOn) "nyala" else "mati") + ")")
@@ -294,7 +313,10 @@ class UsbCamera(private val ctx: Context, private val onChange: () -> Unit) {
             // Urutan rana sesuai panduan: tekan setengah (AF) -> 250 ms -> tekan penuh -> 100 ms -> lepas penuh -> lepas setengah.
             var r: Ptp.Reply
             try {
+                val tHalf = System.currentTimeMillis()
                 val half = ptp.command(0x9128, 1, 0)
+                // tekan setengah baru dijawab setelah AF selesai (lihat libgphoto2), jadi lamanya = waktu fokus
+                Ptp.log("AF saat jepret " + (System.currentTimeMillis() - tHalf) + " ms (0x" + Integer.toHexString(half.code) + ")")
                 Thread.sleep(250)
                 r = ptp.command(0x9128, 2, 0)
                 Thread.sleep(100)

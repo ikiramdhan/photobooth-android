@@ -72,6 +72,10 @@ class MainActivity : Activity() {
             }.start()
         }
 
+        /** Autofokus duluan saat hitung mundur (tanpa jawaban ke JS; hasilnya ada di log USB). */
+        @JavascriptInterface
+        fun preFocus() { Thread { try { usb.preFocus() } catch (_: Exception) {} }.start() }
+
         /** Live view Canon: hasil dikirim ke window.onPBLive(reqId, json); frame terbaru ada di /__pbcam/live.jpg. */
         @JavascriptInterface
         fun liveStart(reqId: String) = liveCall(reqId) { usb.liveStart() }
@@ -194,7 +198,7 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun version(): String = "0.9.0"
+        fun version(): String = "0.9.1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
